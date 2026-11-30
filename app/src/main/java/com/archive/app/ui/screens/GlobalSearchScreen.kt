@@ -73,6 +73,8 @@ import kotlinx.coroutines.withContext
  *   结果含站点帖子与 Discord 帖子。
  * - 创作者搜索匹配**名称或 ID**；纯数字（≥3 位）或 pixiv 主页链接里的用户 id 视为精确 pid，
  *   命中的创作者排到最前。
+ * - 本地作者库没收录该 ID 时，**提交搜索**会再在线按 ID 精确查找（patreon → fanbox 依次探测）
+ *   兜底：作者经常改名，ID 不变，本地库过期也不影响按 ID 找到人。
  * - 「离线归档」Tab 在**本地**收藏全文缓存（打开过详情页的收藏帖）里做包含匹配，
  *   断网也能搜。
  */
@@ -440,12 +442,52 @@ class SearchViewModel @Inject constructor(
                     .thenByDescending { it.favorited },
             )
         rawCreators = result
+        if (result.isNotEmpty()) {
+            _state.value = _state.value.copy(
+                creatorResults = sortCreators(rawCreators, _state.value.creatorSort, query),
+                loading = if (finishLoading) false else _state.value.loading,
+                error = null,
+                hint = null,
+            )
+            return
+        }
+        // 本地库没命中：只在**提交时**（且查询像 ID）做在线按 ID 精确查找兜底。
+        // 输入过程（finishLoading=false）绝不发网络请求，维持「只在提交时联网」的限流约定。
+        if (!finishLoading || !looksLikeCreatorId(query)) {
+            _state.value = _state.value.copy(
+                creatorResults = emptyList(),
+                loading = if (finishLoading) false else _state.value.loading,
+                error = null,
+                hint = "没有匹配的创作者（可在「发现」页同步作者库后再搜）",
+            )
+            return
+        }
+        val found = lookupOnlineById(query)
+        // 探测期间用户可能已改词/重新提交：过期结果照旧丢弃
+        if (_state.value.query != query) return
+        rawCreators = listOfNotNull(found)
         _state.value = _state.value.copy(
-            creatorResults = sortCreators(rawCreators, _state.value.creatorSort, query),
-            loading = if (finishLoading) false else _state.value.loading,
+            creatorResults = rawCreators,
+            loading = false,
             error = null,
-            hint = if (result.isEmpty()) "没有匹配的创作者（可在「发现」页同步作者库后再搜）" else null,
+            hint = if (found == null) {
+                "没有匹配的创作者（本地作者库与在线按 ID 查找均未命中）"
+            } else {
+                "已在线按 ID 找到该作者（本地作者库暂无此 ID，已加入缓存）"
+            },
         )
+    }
+
+    /**
+     * 在线按 ID 精确查找：依次探测已知平台（与发现页的 service 筛选项一致），命中即停。
+     * 每次提交最多两个请求，站点限流可承受；探测失败（无网络/404）一律折成未命中。
+     */
+    private suspend fun lookupOnlineById(id: String): CreatorEntity? {
+        for (service in ONLINE_LOOKUP_SERVICES) {
+            val found = runSearch { creatorRepository.lookupOnline(service, id) }.getOrNull()
+            if (found != null) return found
+        }
+        return null
     }
 
     /** 429（站点限流）与常见网络错误给出可读提示。 */
@@ -479,6 +521,13 @@ class SearchViewModel @Inject constructor(
             PIXIV_URL_PID.find(query)?.let { return it.groupValues[1] }
             return if (query.trim().matches(Regex("""\d{3,}"""))) query.trim() else null
         }
+
+        /** 在线按 ID 查找依次探测的平台（与发现页的 service 筛选项一致）。 */
+        val ONLINE_LOOKUP_SERVICES = listOf("patreon", "fanbox")
+
+        /** 疑似作者 ID：≥3 位、无空白的字母/数字/下划线/连字符（带空格的是普通关键词）。 */
+        fun looksLikeCreatorId(query: String): Boolean =
+            query.matches(Regex("""[\w-]{3,}"""))
     }
 }
 

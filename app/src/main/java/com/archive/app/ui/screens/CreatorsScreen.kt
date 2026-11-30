@@ -95,6 +95,19 @@ class CreatorsViewModel @Inject constructor(
     /** 输入时防抖生效；按下输入法回车/搜索键时通过 [submittedQuery] 立即生效（跳过防抖）。 */
     private val submittedQuery = MutableStateFlow("")
 
+    /**
+     * 在线按 ID 查找的结果（发现页兜底）：本地库没收录该 ID 时，提交搜索会依次探测
+     * patreon / fanbox 的 profile 接口。null = 无结果；加载中用 [onlineLookingUp] 表示。
+     * 命中的作者已写入本地库，下次搜索直接走本地。
+     */
+    val onlineLookup = MutableStateFlow<CreatorEntity?>(null)
+    /** 命中来源："本地库" 或 "在线"（决定置顶行的提示文案）。 */
+    val onlineLookupSource = MutableStateFlow<String?>(null)
+    val onlineLookingUp = MutableStateFlow(false)
+
+    /** 最近一次触发在线查找的 ID；避免同一 ID 重复探测。 */
+    private var lastLookupId: String? = null
+
     private val effectiveQuery: Flow<String> =
         merge(query.debounce(200), submittedQuery).distinctUntilChanged()
 
@@ -129,6 +142,7 @@ class CreatorsViewModel @Inject constructor(
             submittedQuery.value = trimmed
         }
         applyDefaultSortForKeyword(trimmed)
+        maybeLookupOnline(trimmed)
     }
 
     fun onServiceChange(value: String?) { service.value = value }
@@ -158,6 +172,53 @@ class CreatorsViewModel @Inject constructor(
     }
 
     fun onSortChange(mode: CreatorSortMode) { sortMode.value = mode }
+
+    /**
+     * 提交搜索后，若查询是**精确作者 ID**，保证用户总能看到明确的命中行：
+     *
+     * 1. 本地库有该 ID → 直接把本地行放到「ID 直查」位置（列表 SQL 虽也按 id LIKE 匹配，
+     *    但多平台同号时可能淹没在结果里，精确行置顶更直观）；
+     * 2. 本地没有 → 在线依次探测 patreon / fanbox 的 profile 接口，命中即停并写入本地库；
+     * 3. 两头都没有 → 清掉展示行（空态文案说明未命中）。
+     *
+     * 同一 ID 且上次已有结果时不重复探测；关键词清空时清掉展示行。
+     */
+    private fun maybeLookupOnline(keyword: String) {
+        viewModelScope.launch {
+            if (keyword.isEmpty()) {
+                onlineLookup.value = null
+                onlineLookupSource.value = null
+                lastLookupId = null
+                return@launch
+            }
+            if (!keyword.matches(Regex("[\\w-]{3,}"))) {
+                onlineLookup.value = null
+                onlineLookupSource.value = null
+                return@launch
+            }
+            val localHit = runCatching { creatorRepository.byId(keyword) }.getOrNull()
+            val localExact = localHit?.firstOrNull()
+            if (localExact != null) {
+                // 本地精确命中：直接置顶展示，不再联网
+                onlineLookup.value = localExact
+                onlineLookupSource.value = "本地库"
+                lastLookupId = keyword
+                return@launch
+            }
+            if (keyword == lastLookupId && onlineLookup.value != null) return@launch
+            lastLookupId = keyword
+            onlineLookingUp.value = true
+            val found = ONLINE_LOOKUP_SERVICES.firstNotNullOfOrNull { service ->
+                runCatching { creatorRepository.lookupOnline(service, keyword) }.getOrNull()
+            }
+            // 用户可能已改词再提交：只展示与当前关键词一致的探测结果
+            if (query.value.trim() == keyword) {
+                onlineLookup.value = found
+                onlineLookupSource.value = if (found != null) "在线" else null
+            }
+            onlineLookingUp.value = false
+        }
+    }
 
     private var syncing = false
 
@@ -196,6 +257,11 @@ class CreatorsViewModel @Inject constructor(
     }
 
     fun baseUrlOnce(): String = settingsRepository.baseUrlOnce()
+
+    private companion object {
+        /** 在线按 ID 查找依次探测的平台（与发现页的 service 筛选项一致）。 */
+        val ONLINE_LOOKUP_SERVICES = listOf("patreon", "fanbox")
+    }
 }
 
 @Composable
@@ -209,6 +275,9 @@ fun CreatorsScreen(
     var expandedCreatorKey by remember { mutableStateOf<String?>(null) }
     val refreshing by viewModel.refreshing.collectAsStateWithLifecycle()
     val message by viewModel.message.collectAsStateWithLifecycle()
+    val onlineLookup by viewModel.onlineLookup.collectAsStateWithLifecycle()
+    val onlineLookupSource by viewModel.onlineLookupSource.collectAsStateWithLifecycle()
+    val onlineLookingUp by viewModel.onlineLookingUp.collectAsStateWithLifecycle()
     val settings = LocalAppSettings.current
     val items = viewModel.creators.collectAsLazyPagingItems()
 
@@ -254,7 +323,7 @@ fun CreatorsScreen(
                                 viewModel.submitSearch(it)
                                 keyboard?.hide()
                             },
-                            placeholder = "搜索创作者（本地库）",
+                            placeholder = "搜索创作者（名称 / ID）",
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 6.dp, vertical = 4.dp),
@@ -299,8 +368,40 @@ fun CreatorsScreen(
                                 bottom = padding.calculateBottomPadding() + 12.dp,
                             ),
                         ) {
+                            // 在线按 ID 查找（本地库没收录该 ID 时的兜底）：加载中/命中都显示在列表顶部。
+                            // 命中的作者已写入本地库，之后按名称或 ID 的本地搜索都能直接找到。
+                            if (onlineLookingUp) {
+                                item(key = "online-lookup-loading") { AppLoadingItem() }
+                            }
+                            onlineLookup?.let { found ->
+                                item(key = "online-lookup-" + found.service + found.id) {
+                                    Column {
+                                        AppText(
+                                            if (onlineLookupSource == "在线") "在线按 ID 找到（已加入本地缓存）" else "ID 精确命中（本地库）",
+                                            style = AppTextStyle.SMALL,
+                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                                        )
+                                        CreatorRow(
+                                            name = found.name,
+                                            service = found.service,
+                                            creatorId = found.id,
+                                            baseUrl = settings.baseUrl,
+                                            favorited = found.favorited,
+                                            updatedText = Fmt.relative(found.updated),
+                                            onClick = {
+                                                navController.navigate(Routes.creator(found.service, found.id))
+                                            },
+                                        )
+                                    }
+                                }
+                            }
                             if (items.itemCount == 0 && items.loadState.refresh is LoadState.NotLoading) {
-                                item { AppEmptyState("本地还没有作者数据，下拉即可同步") }
+                                item {
+                                    AppEmptyState(
+                                        if (query.isBlank()) "本地还没有作者数据，下拉即可同步"
+                                        else "没有匹配的创作者（名称或 ID）；输入作者 ID 提交后会自动在线查找",
+                                    )
+                                }
                             }
                             items(
                                 count = items.itemCount,
