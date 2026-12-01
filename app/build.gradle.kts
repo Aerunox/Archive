@@ -180,5 +180,5 @@ dependencies {
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.androidx.paging.runtime)
     // 同一份 ONNX 模型在 JVM 上跑：OcrEngineTest 用它验证预/后处理与 PaddleOCR 是否对齐
-    testImplementation("com.microsoft.onnxruntime:onnxruntime:1.22.0")
+    testImplementation("com.microsoft.onnxruntime:onnxruntime:1.32.0")
 }
