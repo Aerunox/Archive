@@ -28,7 +28,7 @@ android {
 dependencies {
     implementation("androidx.appcompat:appcompat:1.7.1")
     implementation("androidx.core:core-ktx:1.19.1")
-    implementation("com.google.android.material:material:1.13.0")
+    implementation("com.google.android.material:material:1.14.0")
 
     // Retrofit & Networking（抄自 Pawchive core 模块）
     api("com.squareup.retrofit2:retrofit:3.0.0")

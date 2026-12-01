@@ -32,7 +32,7 @@ dependencies {
 
     implementation("androidx.appcompat:appcompat:1.7.1")
     implementation("androidx.core:core-ktx:1.19.1")
-    implementation("com.google.android.material:material:1.13.0")
+    implementation("com.google.android.material:material:1.14.0")
 
     // Retrofit - AuthRepository 直接解析 Response/ResponseBody
     implementation("com.squareup.retrofit2:retrofit:3.0.0")
