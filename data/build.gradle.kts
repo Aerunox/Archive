@@ -46,7 +46,7 @@ dependencies {
     implementation("androidx.browser:browser:1.8.0")
 
     // Jetpack DataStore - BookmarkManager/SearchHistoryManager/BlockedCreatorManager 等持久化
-    api("androidx.datastore:datastore-preferences:1.2.1")
+    api("androidx.datastore:datastore-preferences:1.3.0")
 
     // Gson - BookmarkManager/DownloadHistoryManager legacy 数据迁移
     api("com.google.code.gson:gson:2.10.1")

@@ -39,7 +39,7 @@ dependencies {
     api("androidx.security:security-crypto:1.1.0-alpha06")
 
     // Jetpack DataStore
-    implementation("androidx.datastore:datastore-preferences:1.2.1")
+    implementation("androidx.datastore:datastore-preferences:1.3.0")
 
     // Room - 下载历史 / 离线归档 FTS / 订阅 / 下载规则
     implementation("androidx.room:room-runtime:2.8.5")
