@@ -29,7 +29,9 @@ object UrlProvider {
     /** Derives a service subdomain (`{prefix}.pawchive.pw`) from the base URL. */
     private fun subdomainBase(baseUrl: String, prefix: String): String {
         val cleaned = baseUrl.trim().trimEnd('/')
-        if (cleaned.isEmpty()) return subdomainBase(DEFAULT_BASE_URL, prefix)
+        // Base URL 未填写：返回不可达占位地址（UI 层引导页挡住时不会有调用），
+        // 兜底防止空值静默拼出默认站点域名。
+        if (cleaned.isEmpty()) return "about:blank-$prefix"
         val schemeEnd = cleaned.indexOf("://")
         if (schemeEnd <= 0) return cleaned
         val scheme = cleaned.substring(0, schemeEnd)

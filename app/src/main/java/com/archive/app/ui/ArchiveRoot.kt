@@ -350,6 +350,14 @@ fun ArchiveRoot(appViewModel: AppViewModel = hiltViewModel()) {
                         AgeGateScreen(onConfirm = { appViewModel.setAgeConfirmed(true) })
                     }
 
+                    settings.baseUrl.isBlank() -> {
+                        // Base URL 未填写：不渲染主界面、不发起任何网络请求，
+                        // 只显示全屏引导页（保存后立即进入主界面）。
+                        com.archive.app.ui.components.BaseUrlGateScreen(
+                            onSave = { value -> appViewModel.setBaseUrl(value) },
+                        )
+                    }
+
                     else -> {
                         // 界面语言由 MainActivity.attachBaseContext 套用（切语言时 recreate 生效）。
                         // 这里刻意**不**替换 Context —— 换成 ContextImpl 会让 hiltViewModel() 抛

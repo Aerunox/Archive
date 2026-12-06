@@ -64,7 +64,19 @@ class SessionInterceptor @Inject constructor(private val settings: SettingsRepos
 class BaseUrlInterceptor @Inject constructor(private val settings: SettingsRepository) : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
         val request = chain.request()
-        val base = UrlProvider.apiV1(settings.baseUrlOnce()).toHttpUrl()
+        // Base URL 未填写时直接阻断请求（UI 层已用引导页挡住，这里兜底防漏网请求）
+        val configured = settings.baseUrlOnce()
+        if (configured.isBlank()) {
+            android.util.Log.w("BaseUrlInterceptor", "Base URL 未填写，已拦截请求")
+            return okhttp3.Response.Builder()
+                .request(chain.request())
+                .protocol(okhttp3.Protocol.HTTP_1_1)
+                .code(599)
+                .message("Base URL not configured")
+                .body(okhttp3.ResponseBody.create(null, ByteArray(0)))
+                .build()
+        }
+        val base = UrlProvider.apiV1(configured).toHttpUrl()
         val rewritten = request.url.newBuilder()
             .scheme(base.scheme)
             .host(base.host)
