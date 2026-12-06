@@ -34,7 +34,8 @@ data class AppSettings(
     val colorMode: AppColorMode = AppColorMode.FOLLOW_SYSTEM,
     val monetStyle: AppMonetStyle = AppMonetStyle.TONAL_SPOT,
     val seedColor: Long = 0L,
-    val baseUrl: String = UrlProvider.DEFAULT_BASE_URL,
+    /** 默认留空：首次使用时由 ArchiveRoot 弹窗引导用户填写站点地址。 */
+    val baseUrl: String = "",
     val sessionCookie: String = "",
     val blurThumbnails: Boolean = false,
     /** 详情页直接加载原图；默认关（省流量），点进大图查看器仍会取原图。 */
@@ -89,7 +90,8 @@ class SettingsRepository @Inject constructor(@ApplicationContext private val con
             monetStyle = p[Keys.MONET_STYLE]?.let { runCatching { AppMonetStyle.valueOf(it) }.getOrNull() }
                 ?: defaults.monetStyle,
             seedColor = p[Keys.SEED_COLOR] ?: defaults.seedColor,
-            baseUrl = (p[Keys.BASE_URL] ?: defaults.baseUrl).ifBlank { defaults.baseUrl },
+            // 读盘时同样规范化：修复历史版本存入的无 scheme 值（如手输「httoz...」）
+            baseUrl = normalizeBaseUrl(p[Keys.BASE_URL] ?: defaults.baseUrl),
             sessionCookie = p[Keys.SESSION_COOKIE] ?: "",
             blurThumbnails = p[Keys.BLUR_THUMBNAILS] ?: defaults.blurThumbnails,
             loadOriginalInDetail = p[Keys.LOAD_ORIGINAL_IN_DETAIL] ?: defaults.loadOriginalInDetail,
@@ -111,7 +113,7 @@ class SettingsRepository @Inject constructor(@ApplicationContext private val con
     fun baseUrlOnce(): String {
         baseUrlSnapshot?.let { return it }
         val value = runCatching { kotlinx.coroutines.runBlocking { settings.first().baseUrl } }
-            .getOrDefault(UrlProvider.DEFAULT_BASE_URL)
+            .getOrDefault("")
         baseUrlSnapshot = value
         return value
     }
@@ -129,10 +131,38 @@ class SettingsRepository @Inject constructor(@ApplicationContext private val con
     suspend fun setMonetStyle(value: AppMonetStyle) = edit { it[Keys.MONET_STYLE] = value.name }
     suspend fun setSeedColor(value: Long) = edit { it[Keys.SEED_COLOR] = value }
     suspend fun setBaseUrl(value: String) {
-        val trimmed = value.trim()
-        edit { it[Keys.BASE_URL] = trimmed }
+        val normalized = normalizeBaseUrl(value)
+        edit { it[Keys.BASE_URL] = normalized }
         // 写入方同步刷新快照：改完立即生效，不等 collector 的下一帧
-        baseUrlSnapshot = trimmed.ifBlank { UrlProvider.DEFAULT_BASE_URL }
+        baseUrlSnapshot = normalized
+    }
+
+    /**
+     * 规范化 Base URL：自动补 https:// 前缀、去尾部斜杠。
+     * 手输「pawchive.pw」「pawchive.pw/」都能得到合法 URL；
+     * 没有这步，Coil/OkHttp 拿到无 scheme 的地址会抛 IllegalArgumentException 闪退。
+     */
+    fun normalizeBaseUrl(value: String): String {
+        val trimmed = value.trim().trimEnd('/')
+        if (trimmed.isEmpty()) return ""
+        // 已带 http(s) scheme：校验后面是合法 host（防止「httoz://pawchive.pw」这种
+        // 误输入的伪 scheme 混进来——OkHttp/Coil 解析到它直接抛异常闪退）。
+        val schemeMatch = Regex("^(?i)(https?://)(.+)$").find(trimmed)
+        if (schemeMatch != null) {
+            val scheme = schemeMatch.groupValues[1].lowercase()
+            val rest = schemeMatch.groupValues[2]
+            // host 部分：取第一个 / 之前，要求含点号或为 localhost
+            val host = rest.substringBefore('/').substringBefore(':')
+            return if (host.contains('.') || host == "localhost") {
+                scheme + rest
+            } else {
+                "https://$rest"
+            }
+        }
+        // 无 scheme：可能是「httoz:pawchive.pw」这种伪 scheme，先剥掉 xxx: 前缀
+        val cleaned = trimmed.replace(Regex("^(?i)[a-z0-9+.-]+:{1,2}(?://)?"), "").trim()
+        val candidate = if (cleaned.contains('.') ) cleaned else trimmed
+        return "https://$candidate"
     }
 
     suspend fun setSessionCookie(value: String) {

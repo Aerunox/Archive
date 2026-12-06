@@ -358,7 +358,7 @@ private fun buildSettingsGroups(
         SettingItem("Base URL") {
             AppListItem(
                 title = "Base URL",
-                summary = settings.baseUrl,
+                summary = settings.baseUrl.ifBlank { "未填写（默认 pawchive.pw）" },
                 onClick = onEditBaseUrl,
             )
         },
@@ -824,12 +824,12 @@ fun SettingsScreen(
         TextFieldDialog(
             show = editBaseUrl,
             title = "Base URL",
-            hint = "站点域名变更时可修改，默认 https://pawchive.pw。仅 API 与媒体地址跟随此设置；" +
+            hint = "站点 API 与媒体地址的基础域名。默认留空（等价 pawchive.pw）；" +
                 "Cloudflare 过盾、哈希反查与订阅仍走 pawchive.pw",
             initial = settings.baseUrl,
             onDismiss = { editBaseUrl = false },
             onSave = {
-                appViewModel.setBaseUrl(it.ifBlank { "https://pawchive.pw" })
+                appViewModel.setBaseUrl(it)
                 editBaseUrl = false
             },
         )

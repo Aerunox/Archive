@@ -5,11 +5,10 @@
 <h1 align="center">Archive</h1>
 
 <p align="center">
-  一款精致、流畅的第三方 Android 客户端（非官方，与 Pawchive 官方无隶属关系），为你带来 <a href="https://pawchive.pw">Pawchive</a> 平台的完整体验。<br/>
-  基于 Kemono 的内容归档站：聚合 Patreon、Fanbox 等平台的创作者内容，支持浏览、搜索、收藏、下载与端上 OCR。<br/>
+  一款精致、流畅的第三方 Android 客户端，为你带来内容归档站点的完整体验。<br/>
+  浏览、搜索、收藏、下载创作者内容，支持端上 OCR。<br/>
   采用 Miuix（HyperOS 风格）的 Jetpack Compose 单视觉主题。<br/>
   本项目以 <b>功能丰富</b> 为核心：AI 翻译、端上 OCR、12 语言、动态取色一应俱全。<br/>
-  想要更轻量的同类客户端，请看同一作者的 <a href="https://github.com/Aerunox/Pawchive">Pawchive</a>（约 15 MB，以极致轻量简洁为核心）。
 </p>
 
 <p align="center">
@@ -17,60 +16,51 @@
   <img src="https://img.shields.io/badge/Kotlin-2.3.21-7F52FF?style=for-the-badge&logo=kotlin&logoColor=white" alt="Kotlin" />
   <img src="https://img.shields.io/badge/API-30%2B-34A853?style=for-the-badge&logo=android&logoColor=white" alt="Min API" />
   <img src="https://img.shields.io/badge/Target_API-36-3DDC84?style=for-the-badge&logo=android&logoColor=white" alt="Target API" />
-  <a href="https://t.me/Pawchive_Archive"><img src="https://img.shields.io/badge/Telegram-%E9%A2%91%E9%81%93-26A5E4?style=for-the-badge&logo=telegram&logoColor=white" alt="Telegram 频道" /></a>
-  <a href="https://github.com/Aerunox/Pawchive"><img src="https://img.shields.io/badge/%E8%BD%BB%E9%87%8F%E7%89%88-Pawchive-6366F1?style=for-the-badge" alt="轻量版 Pawchive" /></a>
   <img src="https://img.shields.io/badge/%E5%8A%9F%E8%83%BD%E5%8F%96%E5%90%91-%E4%B8%B0%E5%AF%8C%E5%AE%8C%E6%95%B4-0EA5E9?style=for-the-badge" alt="功能取向" />
 </p>
 
 > [!IMPORTANT]
 > 项目已开源且仅供交流和学习使用，不得用于任何商业用途。本应用是纯客户端：不内置、不转存任何内容，
 > 不上传任何用户数据，无统计 SDK；所有内容版权归属原站与各著作者。站点含成人内容：首次启动有
-> 18+ 确认，可选缩略图模糊与禁止截屏。请支持原站 Pawchive。
+> 18+ 确认，可选缩略图模糊与禁止截屏。
 
 > [!NOTE]
-> **非官方声明**：本项目是 [Pawchive](https://pawchive.pw) 平台的**非官方**第三方 Android 客户端，由社区开发者
-> 独立开发与维护，与 Pawchive 官方及其运营团队**不存在任何隶属、合作、赞助或授权关系**；项目名称、图标、界面与
-> 代码均属本项目自有，不代表官方立场。应用内展示的所有内容、账号与数据均经由 Pawchive 公开接口读取，本项目不参与
-> 内容生产与审核，也不内置、不转存任何内容。站点服务条款、内容治理与账号事务一律以 [pawchive.pw](https://pawchive.pw)
+> **独立项目声明**：本项目是由社区开发者独立开发与维护的第三方 Android 客户端；项目名称、图标、界面与
+> 代码均属本项目自有。应用内展示的所有内容均经由用户自行配置的站点公开接口读取，本项目不参与
+> 内容生产与审核，也不内置、不转存任何内容。站点服务条款、内容治理与账号事务一律以用户所配置站点的
 > 官方说明为准；本仓库只负责客户端自身的缺陷与改进建议。
 
 ---
 
-## 设计取向：Archive vs Pawchive
+## 项目概览
 
 > [!TIP]
-> 本仓库与 [Pawchive](https://github.com/Aerunox/Pawchive) 出自同一作者，定位截然不同：
-> **Archive 以「功能丰富」为核心**——AI 翻译、端上 OCR、12 语言、Monet 动态取色，能想到的都做进去；
-> **Pawchive 以「极致轻量简洁」为核心**——约 15 MB、XML + ViewBinding、功能克制、够用就好。
-> 两者共用同一套 `core` / `data` 基座（本仓库直接复用了这两个模块，只重写了 `app` 层）。
+> **Archive 以「功能丰富」为核心**——AI 翻译、端上 OCR、12 语言、Monet 动态取色，能想到的都做进去。
 
-| 维度 | Archive（本项目） | Pawchive |
-|------|------------------|----------|
-| **设计取向** | 功能丰富、体验完整 | 极致轻量简洁 |
-| **核心信条** | 把能想到的都做进去 | 克制，够用就好 |
-| **UI 框架** | Jetpack Compose + Miuix（HyperOS 风格） | XML + ViewBinding，Material 3 |
-| **模块划分** | 3 个模块（`app` / `core` / `data`） | 10 个模块（`app` + 7 个 `feature-*` + `core` / `data`） |
-| **代码规模** | 188 个 Kotlin 文件，约 3.5 万行 | 150 个 Kotlin 文件，约 2.7 万行 |
-| **依赖数量** | 47 个依赖条目 | 37 个依赖条目 |
-| **安装包体积** | 35–43 MB（按 ABI 拆分）/ 97 MB（universal） | 约 15 MB（universal 单包） |
-| **AI 能力** | ✅ 多供应商（OpenAI / Anthropic / Gemini）、多模型档案、结构保真翻译 | ❌ |
-| **OCR** | ✅ PP-OCRv4（PaddleOCR + ONNX Runtime，端上运行） | ❌ |
-| **多语言** | 12 种（含阿拉伯语整页 RTL） | 3 种（简体中文 / English / 日本語） |
-| **外观定制** | 6 态配色（System / Light / Dark / Monet）+ 动态取色 + 种子色 | 6 种配色（默认 + 5 套强调色） |
-| **应用内更新** | ✅ 读取 GitHub Release | ❌（1.9.0 起已移除） |
-| **项目状态** | 持续开发 | 1.9.0 为最终版（EOL） |
-| **开源协议** | GPL-3.0 | MIT |
-| **同源关系** | 复用 Pawchive 的 `core` / `data`，重写 `app` 层 | 原始出处 |
-| **构建工具链** | AGP 9.4.1 · Gradle 9.8.0 · JDK 21 | AGP 9.3.2 · Gradle 9.5.1 · JDK 17 |
-| **自动化测试** | 19 个单元测试类 | 27 个单元测试类 + 1 个仪器化套件 |
+| 维度 | 说明 |
+|------|------|
+| **设计取向** | 功能丰富、体验完整 |
+| **核心信条** | 把能想到的都做进去 |
+| **UI 框架** | Jetpack Compose + Miuix（HyperOS 风格） |
+| **模块划分** | 3 个模块（`app` / `core` / `data`） |
+| **代码规模** | 188 个 Kotlin 文件，约 3.5 万行 |
+| **依赖数量** | 47 个依赖条目 |
+| **安装包体积** | 35–43 MB（按 ABI 拆分）/ 97 MB（universal） |
+| **AI 能力** | ✅ 多供应商（OpenAI / Anthropic / Gemini）、多模型档案、结构保真翻译 |
+| **OCR** | ✅ PP-OCRv4（PaddleOCR + ONNX Runtime，端上运行） |
+| **多语言** | 12 种（含阿拉伯语整页 RTL） |
+| **外观定制** | 6 态配色（System / Light / Dark / Monet）+ 动态取色 + 种子色 |
+| **应用内更新** | ✅ 读取 GitHub Release |
+| **项目状态** | 持续开发 |
+| **开源协议** | GPL-3.0 |
+| **构建工具链** | AGP 9.4.1 · Gradle 9.8.0 · JDK 21 |
+| **自动化测试** | 19 个单元测试类 |
 
-表中数字均取自两个仓库的实际配置文件与发布产物（Archive 1.0.2 / Pawchive 1.9.0），非估计值。
+表中数字均取自本仓库的实际配置文件与发布产物，非估计值。
 
-**怎么选？**
+**适用场景**
 
-- 需要 AI 翻译、端上 OCR、多语言、高度自定义外观 → **留在本仓库（Archive）**
-- 只想要一个够快、够小、够稳定的客户端 → 用 [Pawchive 1.9.0](https://github.com/Aerunox/Pawchive/releases)
-- 想基于共同基座二次开发 → 两边的 `core` / `data` 同源，但请先看清协议差异（本仓库 GPL-3.0 有传染性，Pawchive 为 MIT）
+- 需要 AI 翻译、端上 OCR、多语言、高度自定义外观 → **Archive**
 
 ---
 
@@ -79,9 +69,6 @@
 | 项目 | 定位 | 协议 | 状态 |
 |------|------|------|------|
 | **Archive**（本仓库） | 功能丰富的完整客户端，Compose + Miuix | GPL-3.0 | 持续开发 |
-| [Pawchive](https://github.com/Aerunox/Pawchive) | 极致轻量的简洁客户端，约 15 MB | MIT | 1.9.0 最终版（EOL） |
-| 📢 [Telegram 频道](https://t.me/Pawchive_Archive) | 两个项目共用的发布与公告渠道 | — | — |
-| 🌐 [Pawchive 平台](https://pawchive.pw) | 内容来源站点（本客户端读取其公开接口） | — | — |
 
 ---
 
@@ -96,7 +83,7 @@
 
 ### 精准搜索
 - **关键词搜索**：帖子 / 创作者 / 离线归档三 Tab
-- **作者 ID 直查**：输入作者 ID 精确命中创作者；本地作者库未收录时提交搜索自动在线按 ID 查找（Patreon / Fanbox），结果加入本地缓存
+- **作者 ID 直查**：输入作者 ID 精确命中创作者；本地作者库未收录时提交搜索自动在线按 ID 查找，结果加入本地缓存
 - **文件哈希反查**：粘贴文件哈希（MD5 / SHA-256）追踪素材出处，支持 Discord 结果
 - **离线归档搜索**：在本地收藏的帖子全文里搜索（收藏帖打开过详情页即自动建立全文缓存），断网可用
 - **搜索历史**：本地持久化，保留条数可配置（5–50），支持单条删除
@@ -148,10 +135,10 @@
 | **目标 / 编译 SDK** | 36 / 37 | navigation、coil、media3 等 AAR 元数据要求 API 37 |
 | **UI 框架** | Jetpack Compose（BOM 2026.09.00） | 单一 Compose 代码库，单 Activity |
 | **设计语言** | Miuix 0.9.4（锁定） | HyperOS 风格，业务页面只依赖 `App*` 抽象组件 |
-| **模块化** | 3 个 Gradle 模块 | `app` / `data` / `core`（后两者抄自 Pawchive） |
+| **模块化** | 3 个 Gradle 模块 | `app` / `data` / `core` |
 | **依赖注入** | Hilt + KSP | `@HiltAndroidApp` / `@HiltViewModel` |
 | **本地存储** | Room 2.8.5 + DataStore 1.2.1 | 下载 / 订阅 / 通知 / 下载规则用 Room；收藏全文归档（离线搜索与阅读）与设置用 DataStore |
-| **下载引擎** | 自研 OkHttp 流式下载 | 单连接 + Range 断点续传（源自 Pawchive 1.7.0+） |
+| **下载引擎** | 自研 OkHttp 流式下载 | 单连接 + Range 断点续传 |
 | **网络层** | Retrofit 3.0.0 + OkHttp 5.5.0 | kotlinx.serialization JSON |
 | **图片加载** | Coil 3.6.3 | gif / video / network-okhttp 扩展齐备 |
 | **视频播放** | AndroidX Media3 1.11.1 | ExoPlayer + HLS + OkHttp 数据源 |
@@ -177,7 +164,7 @@ flowchart TD
     end
 
     subgraph net["网络 app-data-remote"]
-        api["PawchiveApi - Retrofit"]
+        api["SiteApi - Retrofit"]
         cf["CloudflareManager 过盾"]
         chain["UA / Session / BaseUrl 拦截器"]
     end
@@ -187,13 +174,13 @@ flowchart TD
         ds[("DataStore 设置 / 收藏全文归档")]
     end
 
-    subgraph ops["后台 data - 抄自 Pawchive"]
+    subgraph ops["后台 data"]
         dl["DownloadCenter 流式下载"]
         workers["WorkManager 定时任务"]
         notify["通知与通知中心"]
     end
 
-    platform{{"Pawchive 平台"}}
+    platform{{"内容站点（用户配置）"}}
     user(("用户"))
 
     user -->|"浏览操作"| screens
@@ -245,7 +232,7 @@ flowchart TD
 
 ### 4. Cloudflare 托管挑战自动过盾
 
-`CloudflareManager`（抄自 Pawchive）通过隐藏 WebView 执行 JS 挑战，提取 `cf_clearance` 并与其
+`CloudflareManager` 通过隐藏 WebView 执行 JS 挑战，提取 `cf_clearance` 并与其
 User-Agent 绑定注入后续 OkHttp 请求：单飞机制复用同一 `CompletableDeferred`、加密存储 25 分钟 TTL、
 403 自动刷新重试，图片加载走同一通道。
 
@@ -267,8 +254,8 @@ PP-OCRv4 检测 + 识别双模型，ONNX Runtime 推理，模型与字典随包�
 ```
 Archive/
 ├── app/                    # UI 层：screens / components / design / navigation / ocr
-├── core/                   # 抄自 Pawchive：Retrofit API / 过盾 / 加密会话 / Room
-├── data/                   # 抄自 Pawchive：下载引擎 / 订阅 / 搜索历史 / 工作线程
+├── core/                   # Retrofit API / 过盾 / 加密会话 / Room
+├── data/                   # 下载引擎 / 订阅 / 搜索历史 / 工作线程
 ├── docs/                   # 架构说明 / API 验证记录 / 本地化待办 / OpenAPI 归档
 ├── tools/                  # 图标生成等脚本
 └── gradle/libs.versions.toml   # 版本目录（依赖单一事实来源）
@@ -329,7 +316,7 @@ release 包为调试签名，可直接安装、同签名覆盖升级。
 |------|------|
 | **单元测试** | 19 个测试类：AI 请求体与协议（含 Anthropic 采样参数互斥）、翻译哨兵解析、HTML 解析（实体单遍解码）、分页源、搜索相关度、URL 推导、OCR 真实推理、图标完整性等 |
 | **R8** | release 开启混淆与资源压缩，产物按 ABI 拆分 |
-| **崩溃诊断** | 全局崩溃捕获（源自 Pawchive），落盘可导出 |
+| **崩溃诊断** | 全局崩溃捕获，落盘可导出 |
 | **语言资源** | 12 种语言；设置分类行标题已覆盖，部分业务文案仍为硬编码中文（持续补齐） |
 
 ---
@@ -374,12 +361,12 @@ release 包为调试签名，可直接安装、同签名覆盖升级。
 
 本项目以 [GNU GPL-3.0](LICENSE)（GNU 通用公共许可证第 3 版）发布。**传染性 Copyleft**：任何基于本项目的修改版或衍生作品（包括修改后重新分发的 APK），都必须以 GPL-3.0 公开完整对应源码，不得闭源。
 
-`core/` 与 `data/` 模块源自 [Pawchive](https://github.com/Aerunox/Pawchive)（MIT License，同一作者，已随本项目转为 GPL-3.0）。若你需要一份**无传染性**的同源基座，请以 Pawchive 仓库的 MIT 版本为基线。第三方依赖各自遵循其原始许可（Apache-2.0 / MIT / BSD 等，均与 GPL-3.0 兼容）。
+第三方依赖各自遵循其原始许可（Apache-2.0 / MIT / BSD 等，均与 GPL-3.0 兼容）。
 
-本项目为独立的第三方非官方客户端，未取得 Pawchive 官方的授权、赞助或背书；Pawchive 名称与相关标识归其各自权利人所有。
+本项目为独立的第三方客户端，未获得任何第三方平台的授权、赞助或背书；相关名称与标识归其各自权利人所有。
 
 ---
 
 <p align="center">
-  <sub>图标资源来自 <a href="https://lucide.dev">Lucide</a> · 主题基于 <a href="https://github.com/miuix-kotlin-multiplatform/miuix">Miuix</a> · 数据来自 <a href="https://pawchive.pw">Pawchive</a> 平台（本项目为非官方客户端）</sub>
+  <sub>图标资源来自 <a href="https://lucide.dev">Lucide</a> · 主题基于 <a href="https://github.com/miuix-kotlin-multiplatform/miuix">Miuix</a> · 数据来自用户自行配置的内容站点</sub>
 </p>

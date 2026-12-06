@@ -53,7 +53,6 @@ import com.archive.app.ui.design.AppTopBar
 import com.archive.app.ui.design.lucide.LucideIcons
 import com.archive.app.ui.theme.LocalPurrColors
 import com.archive.app.util.Fmt
-import com.archive.core.api.GithubRepo
 import com.archive.core.store.SettingsManager
 import com.archive.data.github.UpdateChecker
 import com.archive.data.github.UpdateReleaseInfo
@@ -402,30 +401,6 @@ fun AboutScreen(
                         "遵循各自许可。",
                     style = AppTextStyle.SMALL,
                     modifier = Modifier.padding(horizontal = 20.dp),
-                )
-            }
-            // 仓库入口：源码、发布页与问题反馈都在这里，统一从 GithubRepo.URL 取地址
-            item {
-                AppListItem(
-                    title = "GitHub 仓库",
-                    summary = GithubRepo.URL.removePrefix("https://") + " · 源码与问题反馈",
-                    start = {
-                        Icon(
-                            imageVector = LucideIcons.link,
-                            contentDescription = null,
-                            tint = colors.textSecondary,
-                            modifier = Modifier.size(20.dp),
-                        )
-                    },
-                    end = {
-                        Icon(
-                            imageVector = LucideIcons.externalLink,
-                            contentDescription = null,
-                            tint = colors.textTertiary,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    },
-                    onClick = { openUrl(context, GithubRepo.URL) },
                 )
             }
         }

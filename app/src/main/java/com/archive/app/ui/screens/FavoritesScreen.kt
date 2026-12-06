@@ -123,7 +123,7 @@ class FavoritesViewModel @Inject constructor(
 
     val baseUrl = settingsRepository.settings
         .map { it.baseUrl }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, UrlProvider.DEFAULT_BASE_URL)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, "")
 
     val posts = MutableStateFlow(ListState<FavoritePost>())
     val creators = MutableStateFlow(ListState<FavoriteCreator>())
