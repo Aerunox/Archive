@@ -115,10 +115,11 @@ interface CreatorDao {
         """
         SELECT * FROM creators
         WHERE (:service IS NULL OR service = :service)
-          AND name LIKE '%' || :query || '%'
+          AND (name LIKE '%' || :query || '%' OR id LIKE '%' || :query || '%')
         ORDER BY
           (CASE WHEN :relevance AND :query <> '' THEN
              CASE
+               WHEN id = :query THEN 0
                WHEN LOWER(name) = LOWER(:query) THEN 0
                WHEN LOWER(substr(name, 1, length(:query))) = LOWER(:query) THEN 1
                ELSE 2

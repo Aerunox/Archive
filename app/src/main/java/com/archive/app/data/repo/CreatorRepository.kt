@@ -54,6 +54,30 @@ class CreatorRepository @Inject constructor(
     /** 按 ID 精确匹配（pixiv pid / 纯数字查询时把精确命中排最前）。 */
     suspend fun byId(id: String): List<CreatorEntity> = dao.byId(id)
 
+    /**
+     * 线上按 service+id 精确查找作者（搜索页兜底：本地作者库未同步或没收录该 ID 时用）。
+     *
+     * profile 端点不依赖本地库，直接按 id 查询；作者不存在时接口 404，此处折成 null。
+     * 命中后顺手写入本地库（[CreatorDao.upsertAll]），之后发现页与离线搜索都能用到。
+     * favorited 拿不到（profile 不下发）记 0；updated 是 ISO 字符串，为免解析分歧记 null。
+     */
+    suspend fun lookupOnline(service: String, id: String): CreatorEntity? {
+        val dto = runCatching { api.profile(service, id) }.getOrNull() ?: return null
+        val name = dto.name?.takeIf { it.isNotBlank() } ?: return null
+        val entity = CreatorEntity(
+            service = service,
+            id = dto.id?.takeIf { it.isNotBlank() } ?: id,
+            name = name,
+            publicId = dto.publicId,
+            indexed = null,
+            updated = null,
+            favorited = 0,
+            everImported = dto.everImported ?: false,
+        )
+        runCatching { dao.upsertAll(listOf(entity)) }
+        return entity
+    }
+
     /** 本地作者库关键词搜索（搜索页创作者 Tab 用）。 */
     suspend fun searchAll(query: String): List<CreatorEntity> = dao.searchAll(query)
 
