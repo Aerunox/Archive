@@ -168,7 +168,7 @@ dependencies {
 
     // 端上文字识别：PP-OCR（PaddleOCR）模型 + ONNX Runtime 推理。
     // 模型与字典放在 app/src/main/assets/ocr/，管线见 com.archive.app.ocr.OcrEngine。
-    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.22.0")
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")
 
     implementation(libs.miuix.ui)
     implementation(libs.miuix.preference)
