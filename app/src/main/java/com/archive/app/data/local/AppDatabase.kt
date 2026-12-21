@@ -92,15 +92,28 @@ interface CreatorDao {
     @Query("SELECT * FROM creators WHERE service = :service AND id = :id LIMIT 1")
     suspend fun find(service: String, id: String): CreatorEntity?
 
-    /** 名称或 ID 匹配（照 Pawchive：创作者搜索同时匹配名字与 id）。 */
+    /**
+     * 名称 / ID / publicId 匹配（照 Pawchive：创作者搜索同时匹配名字与 id）。
+     * publicId 纳入匹配是为了 Fanbox handle（子域名）也能直接搜到人：
+     * fanbox 作者页常以 `maruput.fanbox.cc` 示人，而库里 name 是「多摩 丸彦」、id 是数字，
+     * 只有 public_id 才是 maruput。
+     */
     @Query(
-        "SELECT * FROM creators WHERE (name LIKE '%' || :query || '%' OR id LIKE '%' || :query || '%') " +
+        "SELECT * FROM creators WHERE (name LIKE '%' || :query || '%' OR id LIKE '%' || :query || '%' " +
+            "OR publicId LIKE '%' || :query || '%') " +
             "ORDER BY favorited DESC LIMIT 200",
     )
     suspend fun searchByNameOrId(query: String): List<CreatorEntity>
 
     @Query("SELECT * FROM creators WHERE id = :id ORDER BY favorited DESC LIMIT 20")
     suspend fun byId(id: String): List<CreatorEntity>
+
+    /** Fanbox 链接里的 handle（= public_id）精确查找；大小写不敏感（FANBOX 子域不区分大小写）。 */
+    @Query(
+        "SELECT * FROM creators WHERE service = :service AND LOWER(publicId) = LOWER(:publicId) " +
+            "ORDER BY favorited DESC LIMIT 20",
+    )
+    suspend fun byPublicId(service: String, publicId: String): List<CreatorEntity>
 
     /**
      * 发现页本地作者库分页：排序键（`updated` / `favorited`）与升降序都做成参数，
@@ -110,16 +123,19 @@ interface CreatorDao {
      * 越小越靠前），同档内再用排序键兜底。相关度必须在 SQL 里算：本地库有 9 万+ 行且走
      * Paging，先取到内存再重排会把翻页顺序彻底打乱。用 `substr` 而非 `LIKE 'x%'`
      * 是为了让中日文名称的前缀判断同样准确（`LIKE` 对非 ASCII 不区分大小写，反而会误判）。
+     * publicId 与 id 一样参与匹配/精确命中：粘贴 Fanbox 链接时查询词已归一成 handle。
      */
     @Query(
         """
         SELECT * FROM creators
         WHERE (:service IS NULL OR service = :service)
-          AND (name LIKE '%' || :query || '%' OR id LIKE '%' || :query || '%')
+          AND (name LIKE '%' || :query || '%' OR id LIKE '%' || :query || '%'
+               OR publicId LIKE '%' || :query || '%')
         ORDER BY
           (CASE WHEN :relevance AND :query <> '' THEN
              CASE
                WHEN id = :query THEN 0
+               WHEN LOWER(publicId) = LOWER(:query) THEN 0
                WHEN LOWER(name) = LOWER(:query) THEN 0
                WHEN LOWER(substr(name, 1, length(:query))) = LOWER(:query) THEN 1
                ELSE 2

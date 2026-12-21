@@ -103,6 +103,8 @@
     <string name="save_original">Сохранить оригинал</string>
     <string name="save_all_originals">Сохранить все оригиналы</string>
     <string name="copy_image_link">Скопировать ссылку на изображение</string>
+    <string name="copy_page_text">Скопировать текст страницы</string>
+    <string name="page_text_copied">Текст страницы скопирован</string>
     <string name="image_link">Ссылка на изображение</string>
     <string name="open_external_link">Открыть внешнюю ссылку</string>
     <string name="action_open">Открыть</string>

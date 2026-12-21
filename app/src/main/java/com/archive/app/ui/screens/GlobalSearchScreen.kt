@@ -14,6 +14,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
@@ -47,8 +48,10 @@ import com.archive.app.ui.design.AppTopBar
 import com.archive.app.ui.design.appListModifier
 import com.archive.app.ui.design.lucide.LucideIcons
 import com.archive.app.ui.navigation.Routes
+import com.archive.app.util.FanboxLink
 import com.archive.app.util.Fmt
 import com.archive.app.util.SearchRelevance
+import com.archive.app.util.readClipboardText
 import com.archive.app.util.FavedSeqIndex
 import com.archive.app.util.PostSortMode
 import com.archive.app.util.sortedFor
@@ -71,8 +74,11 @@ import kotlinx.coroutines.withContext
  *   连续请求会直接返回 429，所以不做“边打边搜”的远程搜索；输入过程中只做**本地**创作者过滤。
  * - 查询为 32/64 位十六进制（可带 `0x` 前缀）时**自动路由到文件哈希反查**，
  *   结果含站点帖子与 Discord 帖子。
- * - 创作者搜索匹配**名称或 ID**；纯数字（≥3 位）或 pixiv 主页链接里的用户 id 视为精确 pid，
+ * - 创作者搜索匹配**名称、ID 或 publicId**；纯数字（≥3 位）或 pixiv 主页链接里的用户 id 视为精确 pid，
  *   命中的创作者排到最前。
+ * - 粘贴 **Fanbox 作者链接**（`xxx.fanbox.cc` / `fanbox.cc/@xxx` / 旧版 `pixiv.net/fanbox/creator/<id>`）
+ *   视为作者查询：自动切到创作者标签并按 `publicId`（= handle）/ 数字 id 查本地作者库；
+ *   旧版带数字 id 的链接提交后还可在线 profile 兜底，未收录 / 作者库未同步给出明确提示。
  * - 本地作者库没收录该 ID 时，**提交搜索**会再在线按 ID 精确查找（patreon → fanbox 依次探测）
  *   兜底：作者经常改名，ID 不变，本地库过期也不影响按 ID 找到人。
  * - 「离线归档」Tab 在**本地**收藏全文缓存（打开过详情页的收藏帖）里做包含匹配，
@@ -217,9 +223,11 @@ class SearchViewModel @Inject constructor(
         CreatorSort.NAME_DESC -> list.sortedByDescending { it.name.lowercase() }
     }
 
-    /** 相关度分档：0=pid 精确命中，1=名称完全相同，2=名称前缀，3=名称包含，4=其余（仅 id 包含）。 */
+    /** 相关度分档：0=pid/publicId 精确命中，1=名称完全相同，2=名称前缀，3=名称包含，4=其余（仅 id 包含）。 */
     private fun creatorMatchRank(creator: CreatorEntity, pid: String?, keyword: String): Int {
         if (pid != null && creator.id == pid) return 0
+        // Fanbox handle（public_id）与 id 同级看：搜 `maruput` 时精确命中的那位排最前
+        if (creator.publicId?.lowercase() == keyword) return 0
         val name = creator.name.lowercase()
         return when {
             name == keyword -> 1
@@ -232,6 +240,11 @@ class SearchViewModel @Inject constructor(
     /** 输入变化：只更新关键词并做本地创作者过滤（不发网络请求）。 */
     fun onQueryChange(text: String) {
         _state.value = _state.value.copy(query = text)
+        // 贴进/输入 Fanbox 作者链接：唯一有意义的结果是「这位作者是否被收录」，
+        // 直接切到创作者标签，免得用户停在帖子页看到「没有找到相关帖子」。
+        if (FanboxLink.parse(text) != null && _state.value.tab != Tab.CREATORS) {
+            _state.value = _state.value.copy(tab = Tab.CREATORS)
+        }
         if (text.isBlank()) {
             creatorFilterJob?.cancel()
             // 清空输入 = 回到初始状态：在途请求也一并放弃，否则它的结果会被下面的守卫丢掉、
@@ -413,6 +426,12 @@ class SearchViewModel @Inject constructor(
         }
 
     private suspend fun filterCreators(query: String, finishLoading: Boolean = false) {
+        // 粘贴的 Fanbox 作者链接走专门的「按链接查收录」分支（不拿整条 URL 去 LIKE 名称）
+        FanboxLink.parse(query)?.let { link ->
+            // 用 trim 后的词做「结果是否已过期」比对：输入框可能带首尾空白
+            resolveFanboxCreator(query.trim(), link, finishLoading)
+            return
+        }
         val pid = extractPixivPid(query)
         val outcome = runSearch {
             if (pid != null) {
@@ -479,6 +498,94 @@ class SearchViewModel @Inject constructor(
     }
 
     /**
+     * 粘贴的 Fanbox 作者链接 → 是否被 pawchive 收录。
+     *
+     * - handle（`xxx.fanbox.cc` / `@xxx`）：本地作者库按 publicId 精确查。
+     *   pawchive 的 profile 端点只认数字 id，没有本地作者库就没法把 handle 换成 id，
+     *   因此本地库为空时只能如实提示「先同步作者库」，不能武断说未收录。
+     * - 旧版 `pixiv.net/fanbox/creator/<数字 id>`：本地按 id 查，提交时未命中再在线
+     *   profile 兜底（沿用 [lookupOnlineById] 的约定：只在提交时联网）。
+     * - 命中的作者 `everImported=false` 表示档案里有这号人但还没有已导入内容，界面上以
+     *   「未导入」角标体现（[CreatorsResults]），这里不再额外写提示。
+     */
+    private suspend fun resolveFanboxCreator(
+        query: String,
+        link: FanboxLink.Parsed,
+        finishLoading: Boolean,
+    ) {
+        val handle = link.handle
+        val creatorId = link.creatorId
+        val outcome = runSearch {
+            buildList {
+                handle?.let { addAll(creatorRepository.byPublicId("fanbox", it)) }
+                creatorId?.let { id ->
+                    addAll(creatorRepository.byId(id).filter { it.service == "fanbox" })
+                }
+            }.distinctBy { it.service to it.id }
+        }
+        // 输入框已不是这个词（或已有更新的提交）：丢弃过期结果，别把 loading 提前关掉
+        if (_state.value.query.trim() != query) return
+        val failure = outcome.exceptionOrNull()
+        if (failure != null) {
+            _state.value = _state.value.copy(
+                loading = if (finishLoading) false else _state.value.loading,
+                error = "本地作者库查询失败：${friendlyError(failure)}",
+                hint = null,
+            )
+            return
+        }
+        val hits = outcome.getOrDefault(emptyList())
+        if (hits.isNotEmpty()) {
+            rawCreators = hits
+            _state.value = _state.value.copy(
+                creatorResults = sortCreators(rawCreators, _state.value.creatorSort, query),
+                loading = if (finishLoading) false else _state.value.loading,
+                error = null,
+                hint = null,
+            )
+            return
+        }
+        // 本地未命中：旧版链接带数字 id 时，提交后在线 profile 端点兜底
+        if (creatorId != null && finishLoading) {
+            val found = runSearch { creatorRepository.lookupOnline("fanbox", creatorId) }.getOrNull()
+            if (_state.value.query.trim() != query) return
+            rawCreators = listOfNotNull(found)
+            _state.value = _state.value.copy(
+                creatorResults = rawCreators,
+                loading = false,
+                error = null,
+                hint = if (found == null) {
+                    "pawchive 未收录该 Fanbox 作者（本地作者库与在线按 ID 查找均未命中）"
+                } else {
+                    "已在线按 ID 找到该作者（本地作者库暂无此 ID，已加入缓存）"
+                },
+            )
+            return
+        }
+        // 是否「全量同步过」不能只看 cachedCount>0：在线按 ID 查到的作者也会写进库，
+        // 只有零星几行时不能把「本地没查到」当成站点未收录
+        val librarySynced = runSearch { creatorRepository.isLibrarySynced() }.getOrDefault(false)
+        if (_state.value.query.trim() != query) return
+        rawCreators = emptyList()
+        _state.value = _state.value.copy(
+            creatorResults = emptyList(),
+            loading = if (finishLoading) false else _state.value.loading,
+            error = null,
+            hint = when {
+                // 本地作者库未同步：handle 无法在线反查，只能让用户先同步；数字 id 提交后可在线查
+                !librarySynced && creatorId != null && !finishLoading ->
+                    "本地作者库尚未同步；按搜索键可在线按 ID 查找"
+                !librarySynced ->
+                    "本地作者库尚未同步，无法判断是否收录：请先到「发现」页同步作者库后再试"
+                // 数字 id 链接：等提交后才联网查 profile，输入过程中先不武断说未收录
+                creatorId != null -> null
+                else -> "pawchive 未收录该 Fanbox 作者（@${handle.orEmpty()} 在本地作者库无匹配；" +
+                    "若作者库较旧，可到「发现」页下拉同步后再试）"
+            },
+        )
+    }
+
+    /**
      * 在线按 ID 精确查找：依次探测已知平台（与发现页的 service 筛选项一致），命中即停。
      * 每次提交最多两个请求，站点限流可承受；探测失败（无网络/404）一律折成未命中。
      */
@@ -540,6 +647,7 @@ fun GlobalSearchScreen(
     val history by viewModel.history.collectAsStateWithLifecycle()
     val settings = LocalAppSettings.current
     val keyboard = LocalSoftwareKeyboardController.current
+    val context = LocalContext.current
     // 多选模式：搜索框、搜索历史、结果子标签、排序都让位（退出多选自动恢复）
     val selectionScoped = isPostSelectionActive()
 
@@ -568,7 +676,7 @@ fun GlobalSearchScreen(
                         keyboard?.hide()
                         viewModel.submit(it)
                     },
-                    placeholder = "关键词 / MD5 / SHA-256",
+                    placeholder = "关键词 / 作者链接 / MD5 / SHA-256",
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 6.dp, vertical = 4.dp),
@@ -582,6 +690,42 @@ fun GlobalSearchScreen(
                         }
                     },
                 )
+
+                // 复制了 Fanbox 作者链接后不必长按粘贴：点一下直接读剪贴板查是否被收录
+                // （只在用户点按时读取剪贴板，不在进页时自动读，避免 Android 13+ 反复弹系统提示）
+                if (state.query.isEmpty()) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        AppCard(
+                            onClick = {
+                                val text = readClipboardText(context)
+                                if (text == null || FanboxLink.parse(text) == null) {
+                                    android.widget.Toast.makeText(
+                                        context,
+                                        "剪贴板里没有 Fanbox 作者链接",
+                                        android.widget.Toast.LENGTH_SHORT,
+                                    ).show()
+                                } else {
+                                    keyboard?.hide()
+                                    // 先填进输入框（会自动切到「创作者」标签），再提交触发查询
+                                    viewModel.onQueryChange(text)
+                                    viewModel.submit(text)
+                                }
+                            },
+                        ) {
+                            AppText(
+                                "识别剪贴板里的 Fanbox 作者链接",
+                                style = AppTextStyle.SMALL,
+                                color = com.archive.app.ui.theme.LocalPurrColors.current.primary,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
+                }
 
                 // 搜索历史（提交式搜索才写入历史）
                 if (state.query.isEmpty() && history.isNotEmpty()) {
@@ -687,7 +831,7 @@ fun GlobalSearchScreen(
                     onRetry = { viewModel.submit(state.query) },
                 )
                 state.query.isBlank() -> AppEmptyState(
-                    "输入关键词开始搜索\n· 帖子 / 创作者关键词（≥3 字符）\n· 文件哈希反查：MD5 / SHA-256\n· 离线归档：在收藏过的帖子全文里搜索",
+                    "输入关键词开始搜索\n· 帖子 / 创作者关键词、作者 ID、Fanbox 作者链接（粘贴即查是否收录）\n· 文件哈希反查：MD5 / SHA-256\n· 离线归档：在收藏过的帖子全文里搜索",
                 )
                 else -> when (state.tab) {
                     SearchViewModel.Tab.POSTS -> PostsResults(state, navController)
@@ -792,6 +936,8 @@ private fun CreatorsResults(
                 baseUrl = baseUrl,
                 favorited = creator.favorited,
                 updatedText = Fmt.relative(creator.updated),
+                // 档案里有这号人但还没有导入内容：与发现页同一套「未导入」标记
+                extraSuffix = if (!creator.everImported) "未导入" else null,
                 onClick = { navController.navigate(Routes.creator(creator.service, creator.id)) },
             )
         }

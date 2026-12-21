@@ -103,6 +103,8 @@
     <string name="save_original">Aslı kaydet</string>
     <string name="save_all_originals">Tüm asılları kaydet</string>
     <string name="copy_image_link">Görsel bağlantısını kopyala</string>
+    <string name="copy_page_text">Sayfa metnini kopyala</string>
+    <string name="page_text_copied">Sayfa metni kopyalandı</string>
     <string name="image_link">Görsel bağlantısı</string>
     <string name="open_external_link">Harici bağlantıyı aç</string>
     <string name="action_open">Aç</string>

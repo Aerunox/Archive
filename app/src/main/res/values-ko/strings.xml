@@ -103,6 +103,8 @@
     <string name="save_original">원본 저장</string>
     <string name="save_all_originals">모든 원본 저장</string>
     <string name="copy_image_link">이미지 링크 복사</string>
+    <string name="copy_page_text">페이지 텍스트 복사</string>
+    <string name="page_text_copied">페이지 텍스트를 복사했습니다</string>
     <string name="image_link">이미지 링크</string>
     <string name="open_external_link">외부 링크 열기</string>
     <string name="action_open">열기</string>

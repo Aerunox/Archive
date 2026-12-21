@@ -7,7 +7,7 @@ plugins {
 }
 
 /** 版本号单点定义：`defaultConfig` 与 APK 文件名都用它，避免两处漂移。 */
-val appVersionName = "1.0.5"
+val appVersionName = "1.0.7"
 
 android {
     namespace = "com.archive.app"
@@ -18,7 +18,7 @@ android {
         applicationId = "com.archive.app"
         minSdk = 30
         targetSdk = 36
-        versionCode = 6
+        versionCode = 7
         versionName = appVersionName
     }
 
@@ -34,13 +34,14 @@ android {
         }
     }
 
-    // 用调试签名打包 release，保证 APK 可直接安装（正式发布请替换为自己的 keystore）
+    // 用固定的调试签名打包 release，保证 APK 可直接安装、且**同一把密钥**签出的各版本能覆盖升级。
+    // 密钥固定放在 .gradle-home/debug.keystore（不入库）；本机缺失时 release 打包会直接报错，
+    // 不再回退到随机/系统默认的 ~/.android/debug.keystore——那会让每次构建签名都不同，
+    // 手机只能卸载重装（丢数据）。CI 由 .github/workflows/release.yml 从仓库 Secret
+    // DEBUG_KEYSTORE_BASE64 还原同一把 keystore，切勿再在 CI 里 keytool -genkeypair 随机生成。
     signingConfigs {
         create("debugSign") {
-            // 优先用工作区内 keystore（沙箱环境写不了 ~/.android），退回系统默认
-            val localKeystore = rootProject.file(".gradle-home/debug.keystore")
-            storeFile = if (localKeystore.exists()) localKeystore
-            else file("${System.getProperty("user.home")}/.android/debug.keystore")
+            storeFile = rootProject.file(".gradle-home/debug.keystore")
             storePassword = "android"
             keyAlias = "androiddebugkey"
             keyPassword = "android"

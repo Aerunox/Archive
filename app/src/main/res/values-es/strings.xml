@@ -103,6 +103,8 @@
     <string name="save_original">Guardar original</string>
     <string name="save_all_originals">Guardar todos los originales</string>
     <string name="copy_image_link">Copiar enlace de la imagen</string>
+    <string name="copy_page_text">Copiar texto de la página</string>
+    <string name="page_text_copied">Texto de la página copiado</string>
     <string name="image_link">Enlace de la imagen</string>
     <string name="open_external_link">Abrir enlace externo</string>
     <string name="action_open">Abrir</string>

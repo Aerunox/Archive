@@ -50,6 +50,8 @@ ICONS = {
     "languages": "languages",
     "ban": "ban",
     "hardDrive": "hard-drive",
+    # 帖子详情「复制本页文字」
+    "copy": "copy",
 }
 
 CACHE = "/tmp/lucide_svg"

@@ -103,6 +103,8 @@
     <string name="save_original">原画を保存</string>
     <string name="save_all_originals">すべての原画を保存</string>
     <string name="copy_image_link">画像リンクをコピー</string>
+    <string name="copy_page_text">ページのテキストをコピー</string>
+    <string name="page_text_copied">ページのテキストをコピーしました</string>
     <string name="image_link">画像リンク</string>
     <string name="open_external_link">外部リンクを開く</string>
     <string name="action_open">開く</string>

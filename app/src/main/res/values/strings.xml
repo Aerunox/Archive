@@ -103,6 +103,8 @@
     <string name="save_original">保存原图</string>
     <string name="save_all_originals">保存全部原图</string>
     <string name="copy_image_link">复制图片链接</string>
+    <string name="copy_page_text">复制本页文字</string>
+    <string name="page_text_copied">已复制本页文字</string>
     <string name="image_link">图片链接</string>
     <string name="open_external_link">打开外部链接</string>
     <string name="action_open">打开</string>

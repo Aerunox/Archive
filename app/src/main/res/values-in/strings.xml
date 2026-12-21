@@ -103,6 +103,8 @@
     <string name="save_original">Simpan asli</string>
     <string name="save_all_originals">Simpan semua asli</string>
     <string name="copy_image_link">Salin tautan gambar</string>
+    <string name="copy_page_text">Salin teks halaman</string>
+    <string name="page_text_copied">Teks halaman disalin</string>
     <string name="image_link">Tautan gambar</string>
     <string name="open_external_link">Buka tautan eksternal</string>
     <string name="action_open">Buka</string>

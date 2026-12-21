@@ -1,10 +1,12 @@
 package com.archive.app.data.repo
 
+import android.content.Context
 import androidx.paging.PagingSource
 import com.archive.app.data.toEntity
 import com.archive.app.data.local.AppDatabase
 import com.archive.app.data.local.CreatorEntity
 import com.archive.app.data.remote.PawchiveApi
+import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -16,8 +18,23 @@ import javax.inject.Singleton
 class CreatorRepository @Inject constructor(
     private val api: PawchiveApi,
     db: AppDatabase,
+    @ApplicationContext private val context: Context,
 ) {
     private val dao = db.creatorDao()
+
+    /**
+     * 本地作者库是否已完成过一次全量同步（刷新成功且写入非空）。
+     *
+     * 仅靠 `cachedCount() > 0` 判断会漏：在线按 ID 查到的作者也会被 [lookupOnline] 写进库，
+     * 库里只有零星几行时，「按 publicId 没查到」就不能武断说站点未收录（详见 Fanbox 链接查收录）。
+     */
+    private val syncPrefs by lazy {
+        context.getSharedPreferences("creator_library", Context.MODE_PRIVATE)
+    }
+
+    /** 本地作者库是否可用于判断「是否收录」（全量同步过且当前有数据）。 */
+    suspend fun isLibrarySynced(): Boolean =
+        syncPrefs.getBoolean(KEY_FULL_SYNCED, false) && dao.count() > 0
 
     /**
      * 全量拉取作者列表并**整体替换**本地库（服务端已移除的作者会一起删掉），返回拉到的行数。
@@ -36,6 +53,10 @@ class CreatorRepository @Inject constructor(
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             dao.replaceAllInChunks(entities)
         }
+        // 只有真正写入全量快照才算「同步过」：空响应不覆盖旧数据，也不该把标志置真
+        if (entities.isNotEmpty()) {
+            syncPrefs.edit().putBoolean(KEY_FULL_SYNCED, true).apply()
+        }
         return entities.size
     }
 
@@ -53,6 +74,13 @@ class CreatorRepository @Inject constructor(
 
     /** 按 ID 精确匹配（pixiv pid / 纯数字查询时把精确命中排最前）。 */
     suspend fun byId(id: String): List<CreatorEntity> = dao.byId(id)
+
+    /**
+     * 按 publicId 精确匹配（Fanbox 链接里的 handle → public_id）。
+     * 链接本身只带 handle 时，本地作者库是唯一能把它换成数字 id 的索引。
+     */
+    suspend fun byPublicId(service: String, publicId: String): List<CreatorEntity> =
+        dao.byPublicId(service, publicId)
 
     /**
      * 线上按 service+id 精确查找作者（搜索页兜底：本地作者库未同步或没收录该 ID 时用）。
@@ -81,7 +109,10 @@ class CreatorRepository @Inject constructor(
     /** 本地作者库关键词搜索（搜索页创作者 Tab 用）。 */
     suspend fun searchAll(query: String): List<CreatorEntity> = dao.searchAll(query)
 
-    suspend fun clearCache() = dao.clear()
+    suspend fun clearCache() {
+        dao.clear()
+        syncPrefs.edit().putBoolean(KEY_FULL_SYNCED, false).apply()
+    }
 
     /** 发现页本地作者库分页（排序键 + 升降序，见 [com.archive.app.util.CreatorSortMode]）。 */
     fun paging(
@@ -91,4 +122,8 @@ class CreatorRepository @Inject constructor(
         ascending: Boolean,
         relevance: Boolean = false,
     ): PagingSource<Int, CreatorEntity> = dao.paging(service, query, sortKey, ascending, relevance)
+
+    private companion object {
+        const val KEY_FULL_SYNCED = "full_synced"
+    }
 }

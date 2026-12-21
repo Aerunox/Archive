@@ -436,6 +436,16 @@ object LucideIcons {
             ),
         ).also { _hardDrive = it }
 
+    private var _copy: ImageVector? = null
+    val copy: ImageVector
+        get() = _copy ?: stroke(
+            name = "copy",
+            paths = listOf(
+            "M 10,8 L 20,8 A 2,2 0 0 1 22,10 L 22,20 A 2,2 0 0 1 20,22 L 10,22 A 2,2 0 0 1 8,20 L 8,10 A 2,2 0 0 1 10,8 Z",
+            "M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2",
+            ),
+        ).also { _copy = it }
+
     private var _favoritesFill: ImageVector? = null
     val favoritesFill: ImageVector
         get() = _favoritesFill ?: stroke(

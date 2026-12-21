@@ -103,6 +103,8 @@
     <string name="save_original">Save original</string>
     <string name="save_all_originals">Save all originals</string>
     <string name="copy_image_link">Copy image link</string>
+    <string name="copy_page_text">Copy page text</string>
+    <string name="page_text_copied">Page text copied</string>
     <string name="image_link">Image link</string>
     <string name="open_external_link">Open external link</string>
     <string name="action_open">Open</string>

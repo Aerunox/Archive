@@ -103,6 +103,8 @@
     <string name="save_original">حفظ الأصل</string>
     <string name="save_all_originals">حفظ كل الأصول</string>
     <string name="copy_image_link">نسخ رابط الصورة</string>
+    <string name="copy_page_text">نسخ نص الصفحة</string>
+    <string name="page_text_copied">تم نسخ نص الصفحة</string>
     <string name="image_link">رابط الصورة</string>
     <string name="open_external_link">فتح رابط خارجي</string>
     <string name="action_open">فتح</string>

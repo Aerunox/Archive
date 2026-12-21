@@ -47,6 +47,7 @@ class LucideIconsTest {
         "mine" to LucideIcons.mine,
         "forward" to LucideIcons.forward,
         "ellipsis" to LucideIcons.ellipsis,
+        "copy" to LucideIcons.copy,
     )
 
     @Test

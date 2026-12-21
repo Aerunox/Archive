@@ -105,6 +105,10 @@ img 子域从 Base URL 自动推导（`img.<host>`），站点换域名时改一
 - `/creators` 的 `indexed/updated` 是 Unix 秒（数字），`/profile` 是 ISO 字符串 → `FlexLongSerializer` 兼容两种。
 - 收藏条目模型为作者形（`faved_seq/id/indexed/last_imported/name/service/updated`）。
 - `origin` / `preview_state` / `poll` 形状未定 → 解码为 `JsonElement` 透传忽略。
+- **作者身份字段（实测 2026-12-21）**：`/creators` 与 `/profile` 的 fanbox 记录里 `id` 是数字 creator id
+  （`/{service}/user/{creator_id}/...` 只认它，换成 handle 会 404），`public_id` 才是 FANBOX 的 handle
+  （`xxx.fanbox.cc` 里的 xxx，如 `id=119251` ↔ `public_id=maruput`）；patreon 的 `public_id` 同理是 vanity 名。
+  → 客户端「粘贴 Fanbox 链接查收录」靠本地作者库按 `public_id` 反查数字 id。
 - **`tags` 字段类型不一致（实测 2026-10-07）**：spec 声明为字符串数组，但真实数据里
   **多数帖子返回 Postgres 数组字面量字符串**（如 `"{\"Atelier Ryza\",Benefits,NSFW}"`，抽样 12 个帖子中 9 个是字符串、
   1 个是数组）。客户端用 `FlexStringListSerializer` 同时接受两种形态，否则详情页整页 JSON 解析失败。

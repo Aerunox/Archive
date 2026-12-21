@@ -48,6 +48,7 @@ import com.archive.app.ui.design.AppButton
 import com.archive.app.ui.design.AppCard
 import com.archive.app.ui.design.AppEmptyState
 import com.archive.app.ui.design.AppErrorState
+import com.archive.app.ui.design.AppIconButton
 import com.archive.app.ui.design.AppLoadingItem
 import com.archive.app.ui.design.AppPullToRefresh
 import com.archive.app.ui.design.AppScaffold
@@ -67,6 +68,7 @@ import javax.inject.Inject
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.Flow
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -74,9 +76,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import com.archive.app.ui.components.CreatorSortMenu
 import com.archive.app.util.CreatorSortMode
+import com.archive.app.util.FanboxLink
+import com.archive.app.util.readClipboardText
 
 @OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
 @HiltViewModel
@@ -101,15 +106,24 @@ class CreatorsViewModel @Inject constructor(
      * 命中的作者已写入本地库，下次搜索直接走本地。
      */
     val onlineLookup = MutableStateFlow<CreatorEntity?>(null)
-    /** 命中来源："本地库" 或 "在线"（决定置顶行的提示文案）。 */
+    /** 命中来源："本地库" / "在线" / "Fanbox 链接"（决定置顶行的提示文案）。 */
     val onlineLookupSource = MutableStateFlow<String?>(null)
     val onlineLookingUp = MutableStateFlow(false)
+    /**
+     * 明确「是否收录」的说明（只在本页列表为空时展示）：
+     * 例如粘贴 Fanbox 链接本地库没有匹配时给出「未收录 / 作者库尚未同步」的结论。
+     */
+    val lookupHint = MutableStateFlow<String?>(null)
 
     /** 最近一次触发在线查找的 ID；避免同一 ID 重复探测。 */
     private var lastLookupId: String? = null
 
     private val effectiveQuery: Flow<String> =
-        merge(query.debounce(200), submittedQuery).distinctUntilChanged()
+        merge(query.debounce(200), submittedQuery)
+            // 粘贴 Fanbox 作者链接：把查询词归一成链接里的 handle / 数字 id 再查本地库
+            // （SQL 的 name/id/publicId 匹配因此能直接命中，不必等提交）
+            .map { raw -> FanboxLink.parse(raw)?.let { it.handle ?: it.creatorId } ?: raw }
+            .distinctUntilChanged()
 
     val creators: Flow<PagingData<CreatorEntity>> = combine(
         service,
@@ -135,6 +149,8 @@ class CreatorsViewModel @Inject constructor(
     /** 点键盘上的回车/搜索键：立即应用当前关键词。 */
     fun submitSearch(raw: String) {
         val trimmed = raw.trim()
+        // 粘贴的是 Fanbox 作者链接：清掉来源筛选，避免结果被「Patreon」等筛选条件藏掉
+        if (FanboxLink.parse(trimmed) != null && service.value != null) service.value = null
         if (trimmed == query.value) {
             submittedQuery.value = trimmed
         } else {
@@ -150,6 +166,16 @@ class CreatorsViewModel @Inject constructor(
     fun onQueryChange(value: String) {
         val wasBlank = query.value.isBlank()
         query.value = value
+        lookupHint.value = null
+        if (value.isBlank()) {
+            // 清空输入：之前的「ID 直查 / 链接命中」置顶行一并撤掉
+            onlineLookup.value = null
+            onlineLookupSource.value = null
+            lastLookupId = null
+        }
+        // 粘贴 Fanbox 链接时清掉来源筛选（链接已经指明作者在 fanbox；若还停在 Patreon 筛选，
+        // 归一后的 handle 查询会被 service 条件过滤掉，看起来像「没收录」）
+        if (FanboxLink.parse(value) != null && service.value != null) service.value = null
         // 从「空」开始输入 = 一次新的搜索 → 默认排序切到相关度；清空 → 回到默认的最新更新。
         // 已经有关键词时继续改写它**不动排序**：用户手动挑的排序不该被后续打字冲掉。
         when {
@@ -174,21 +200,27 @@ class CreatorsViewModel @Inject constructor(
     fun onSortChange(mode: CreatorSortMode) { sortMode.value = mode }
 
     /**
-     * 提交搜索后，若查询是**精确作者 ID**，保证用户总能看到明确的命中行：
+     * 提交搜索后，保证用户总能看到明确的命中 / 未收录结论：
      *
-     * 1. 本地库有该 ID → 直接把本地行放到「ID 直查」位置（列表 SQL 虽也按 id LIKE 匹配，
-     *    但多平台同号时可能淹没在结果里，精确行置顶更直观）；
-     * 2. 本地没有 → 在线依次探测 patreon / fanbox 的 profile 接口，命中即停并写入本地库；
+     * 1. **Fanbox 作者链接** → [resolveFanboxLookup]：按 publicId / 数字 id 查本地库，
+     *    旧版带数字 id 的链接本地没命中再在线 profile 兜底；
+     * 2. 纯作者 ID（≥3 位）→ 本地库有则置顶「本地库」，没有则在线依次探测 patreon / fanbox
+     *    的 profile 接口，命中即停并写入本地库；
      * 3. 两头都没有 → 清掉展示行（空态文案说明未命中）。
      *
      * 同一 ID 且上次已有结果时不重复探测；关键词清空时清掉展示行。
      */
     private fun maybeLookupOnline(keyword: String) {
         viewModelScope.launch {
+            lookupHint.value = null
             if (keyword.isEmpty()) {
                 onlineLookup.value = null
                 onlineLookupSource.value = null
                 lastLookupId = null
+                return@launch
+            }
+            FanboxLink.parse(keyword)?.let { link ->
+                resolveFanboxLookup(keyword, link)
                 return@launch
             }
             if (!keyword.matches(Regex("[\\w-]{3,}"))) {
@@ -220,6 +252,62 @@ class CreatorsViewModel @Inject constructor(
         }
     }
 
+    /**
+     * Fanbox 作者链接 → 是否被 pawchive 收录。
+     *
+     * pawchive 的 fanbox 作者记录里 `publicId` 就是链接里的 handle（`xxx.fanbox.cc` 的 xxx），
+     * 但 profile 端点只认数字 `id`：handle 只能靠本地作者库反查，所以库为空/过期时必须
+     * 如实说明「无法判断 / 可能过期」，不能把本地没查到直接说成站点未收录。
+     * 旧版 `pixiv.net/fanbox/creator/<数字 id>` 链接带了数字 id，本地没命中可在线 profile 兜底。
+     */
+    private suspend fun resolveFanboxLookup(keyword: String, link: FanboxLink.Parsed) {
+        val handle = link.handle
+        val creatorId = link.creatorId
+        val local = runCatching {
+            buildList {
+                handle?.let { addAll(creatorRepository.byPublicId("fanbox", it)) }
+                creatorId?.let { id ->
+                    addAll(creatorRepository.byId(id).filter { it.service == "fanbox" })
+                }
+            }.distinctBy { it.service to it.id }
+        }.getOrNull()
+        if (query.value.trim() != keyword) return
+        if (!local.isNullOrEmpty()) {
+            onlineLookup.value = local.first()
+            onlineLookupSource.value = "Fanbox 链接"
+            lastLookupId = keyword
+            return
+        }
+        // 不能只看 cachedCount>0：在线按 ID 查到的作者也会写进库，只有零星几行时不算「同步过」
+        val librarySynced = runCatching { creatorRepository.isLibrarySynced() }.getOrDefault(false)
+        if (!creatorId.isNullOrEmpty()) {
+            // 旧版链接带数字 id：在线 profile 兜底（命中会写入本地库，列表随后也能搜到）
+            onlineLookingUp.value = true
+            val found = runCatching { creatorRepository.lookupOnline("fanbox", creatorId) }.getOrNull()
+            onlineLookingUp.value = false
+            if (query.value.trim() != keyword) return
+            onlineLookup.value = found
+            onlineLookupSource.value = if (found != null) "在线" else null
+            if (found == null) {
+                lookupHint.value = if (!librarySynced) {
+                    "本地作者库尚未同步，且在线按 ID 未查到该 Fanbox 作者"
+                } else {
+                    "pawchive 未收录该 Fanbox 作者（本地作者库与在线按 ID 查找均未命中）"
+                }
+            }
+            lastLookupId = keyword
+            return
+        }
+        onlineLookup.value = null
+        onlineLookupSource.value = null
+        lookupHint.value = if (!librarySynced) {
+            "本地作者库尚未同步，无法判断是否收录：请先同步作者库后再试"
+        } else {
+            "pawchive 未收录该 Fanbox 作者（@${handle.orEmpty()} 在本地作者库无匹配；" +
+                "若作者库较旧，可下拉同步后再试）"
+        }
+    }
+
     private var syncing = false
 
     /**
@@ -228,7 +316,9 @@ class CreatorsViewModel @Inject constructor(
      */
     fun onEnter() {
         viewModelScope.launch {
-            if (creatorRepository.cachedCount() == 0) refresh()
+            // 未做过全量同步就自动拉一次：库里只有零星在线查到的行时也应补全，
+            // 否则 Fanbox 链接按 publicId 反查会漏人
+            if (!creatorRepository.isLibrarySynced()) refresh()
         }
     }
 
@@ -278,7 +368,9 @@ fun CreatorsScreen(
     val onlineLookup by viewModel.onlineLookup.collectAsStateWithLifecycle()
     val onlineLookupSource by viewModel.onlineLookupSource.collectAsStateWithLifecycle()
     val onlineLookingUp by viewModel.onlineLookingUp.collectAsStateWithLifecycle()
+    val lookupHint by viewModel.lookupHint.collectAsStateWithLifecycle()
     val settings = LocalAppSettings.current
+    val context = LocalContext.current
     val items = viewModel.creators.collectAsLazyPagingItems()
 
     // 每次进入自动刷新：本地作者库为空时自动同步（否则仅用本地数据，避免每次进页下载全量）
@@ -290,7 +382,32 @@ fun CreatorsScreen(
     AppScaffold(
         // 不接可折叠大标题：折叠栏会让顶栏高度随滚动变化、contentPadding 跟着变，
         // 列表反复重新测量；下拉刷新后数据整体重建时这一步会叠加成明显卡顿。
-        topBar = { AppTopBar(title = "发现") },
+        topBar = {
+            AppTopBar(
+                title = "发现",
+                actions = {
+                    // 复制 Fanbox 作者链接后点一下：读剪贴板 → 识别链接 → 直接查是否被 pawchive 收录。
+                    // 只在用户主动点按时读取剪贴板（不在进页时自动读，避免 Android 13+ 反复弹系统提示）
+                    AppIconButton(
+                        onClick = {
+                            val text = readClipboardText(context)
+                            if (text == null || FanboxLink.parse(text) == null) {
+                                android.widget.Toast.makeText(
+                                    context,
+                                    "剪贴板里没有 Fanbox 作者链接",
+                                    android.widget.Toast.LENGTH_SHORT,
+                                ).show()
+                            } else {
+                                viewModel.onQueryChange(text)
+                                viewModel.submitSearch(text)
+                            }
+                        },
+                        icon = LucideIcons.link,
+                        contentDescription = "识别剪贴板中的 Fanbox 作者链接",
+                    )
+                },
+            )
+        },
     ) { padding ->
         // 本页的下拉容器全屏铺底（顶栏盖在内容上面）：scaffold 的 top padding 通过
         // 内置组件的 contentPadding 传给刷新指示器本身，让它露在顶栏下方；
@@ -323,7 +440,7 @@ fun CreatorsScreen(
                                 viewModel.submitSearch(it)
                                 keyboard?.hide()
                             },
-                            placeholder = "搜索创作者（名称 / ID）",
+                            placeholder = "搜索创作者（名称 / ID / Fanbox 链接）",
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 6.dp, vertical = 4.dp),
@@ -377,7 +494,14 @@ fun CreatorsScreen(
                                 item(key = "online-lookup-" + found.service + found.id) {
                                     Column {
                                         AppText(
-                                            if (onlineLookupSource == "在线") "在线按 ID 找到（已加入本地缓存）" else "ID 精确命中（本地库）",
+                                            when {
+                                                onlineLookupSource == "Fanbox 链接" && !found.everImported ->
+                                                    "Fanbox 链接命中：pawchive 已收录该作者（站点暂未导入其内容）"
+                                                onlineLookupSource == "Fanbox 链接" ->
+                                                    "Fanbox 链接命中：pawchive 已收录该作者"
+                                                onlineLookupSource == "在线" -> "在线按 ID 找到（已加入本地缓存）"
+                                                else -> "ID 精确命中（本地库）"
+                                            },
                                             style = AppTextStyle.SMALL,
                                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
                                         )
@@ -388,6 +512,7 @@ fun CreatorsScreen(
                                             baseUrl = settings.baseUrl,
                                             favorited = found.favorited,
                                             updatedText = Fmt.relative(found.updated),
+                                            extraSuffix = if (!found.everImported) "未导入" else null,
                                             onClick = {
                                                 navController.navigate(Routes.creator(found.service, found.id))
                                             },
@@ -398,8 +523,8 @@ fun CreatorsScreen(
                             if (items.itemCount == 0 && items.loadState.refresh is LoadState.NotLoading) {
                                 item {
                                     AppEmptyState(
-                                        if (query.isBlank()) "本地还没有作者数据，下拉即可同步"
-                                        else "没有匹配的创作者（名称或 ID）；输入作者 ID 提交后会自动在线查找",
+                                        lookupHint ?: if (query.isBlank()) "本地还没有作者数据，下拉即可同步"
+                                        else "没有匹配的创作者（名称 / ID）；粘贴 Fanbox 作者链接或输入作者 ID 提交后会自动在线查找",
                                     )
                                 }
                             }

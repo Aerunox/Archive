@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -58,6 +59,8 @@ import com.archive.app.ui.design.AppListItem
 import com.archive.app.ui.design.AppText
 import com.archive.app.ui.design.AppTextStyle
 import com.archive.app.ui.design.AppTopBar
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.background
@@ -89,6 +92,7 @@ import com.archive.app.ui.design.AppScaffold
 import com.archive.app.ui.design.lucide.LucideIcons
 import com.archive.app.ui.navigation.Routes
 import com.archive.app.util.Fmt
+import com.archive.app.util.PageText
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -512,6 +516,8 @@ private fun DetailContent(
     var pendingLink by remember { mutableStateOf<ExternalLinks.Link?>(null) }
     // 长按图片：记录被长按的那张（缩略图菜单）
     var longPressed by remember { mutableStateOf<Attachment?>(null) }
+    // 评论区只渲染前 50 条：「复制本页文字」也取同一批，保证复制到的就是页面上实际展示的内容
+    val shownComments = remember(comments) { comments.take(50) }
     val context = LocalContext.current
     val colors = LocalPurrColors.current
     val settings = LocalAppSettings.current
@@ -548,480 +554,519 @@ private fun DetailContent(
         }
     }
 
-    LazyColumn(
-        Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(top = topPadding, bottom = 24.dp),
-    ) {
-        // ── 离线归档提示条：网络加载失败、正文来自本地收藏全文缓存时明确告知 ──
-        if (showingArchived) {
-            item(key = "archived-banner") {
+    /**
+     * 一键复制本页文字（标题 + 正文 + 评论原文，见 [PageText.fullText]）。
+     * 配合整页 SelectionContainer 的「自由选一段」，这里负责「懒得拖手柄、整页拿走」的场景：
+     * 有的作者把网址写成正文/评论里的普通文字（拆行、夹全角符号），外链抽取识别不到，
+     * 整页复制出去再自己清理比逐段挑选省事。
+     */
+    fun copyAllText() {
+        val text = PageText.fullText(post, shownComments)
+        if (text.isBlank()) return
+        val clipboard = context.getSystemService(ClipboardManager::class.java)
+        clipboard?.setPrimaryClip(
+            ClipData.newPlainText(
+                context.getString(com.archive.app.R.string.copy_page_text),
+                text,
+            ),
+        )
+        android.widget.Toast.makeText(
+            context,
+            context.getString(com.archive.app.R.string.page_text_copied),
+            android.widget.Toast.LENGTH_SHORT,
+        ).show()
+    }
+
+    // 长按任意文字即可自由选中复制（正文、标题、评论、链接文字……）：详情页此前没有
+    // 任何可选文本，作者写歪了的网址既点不开也复制不了。SelectionContainer 包住整个列表后：
+    // - 长按拉起选区手柄，拖动可跨段、跨评论选任意区间；点链接 / 点卡片 / 长按图片不受影响；
+    // - 懒加载列表里尚未组合的项不参与「全选」（Compose 的已知边界），要整页文字用操作行的
+    //   「复制本页文字」（copyAllText，不依赖组合状态，未滚到的评论也会带上）。
+    SelectionContainer {
+        LazyColumn(
+            Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(top = topPadding, bottom = 24.dp),
+        ) {
+            // ── 离线归档提示条：网络加载失败、正文来自本地收藏全文缓存时明确告知 ──
+            if (showingArchived) {
+                item(key = "archived-banner") {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = LucideIcons.folder,
+                            contentDescription = null,
+                            tint = colors.textTertiary,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        AppText(
+                            "网络加载失败，当前显示离线归档副本（可能不是最新）",
+                            style = AppTextStyle.SMALL,
+                            color = colors.textTertiary,
+                            modifier = Modifier.padding(start = 6.dp),
+                        )
+                    }
+                }
+            }
+            // ── 作者头部（X 的帖子详情顶部：大头像 + 名字 + @handle + 关注按钮）──
+            item {
                 Row(
                     Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                        .padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(
-                        imageVector = LucideIcons.folder,
-                        contentDescription = null,
-                        tint = colors.textTertiary,
-                        modifier = Modifier.size(14.dp),
+                    CreatorAvatar(
+                        url = UrlProvider.iconUrl(baseUrl, post.service, post.creatorId),
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .clickable(onClick = onOpenCreator),
+                        contentDescription = androidx.compose.ui.res.stringResource(com.archive.app.R.string.author_avatar),
                     )
-                    AppText(
-                        "网络加载失败，当前显示离线归档副本（可能不是最新）",
-                        style = AppTextStyle.SMALL,
-                        color = colors.textTertiary,
-                        modifier = Modifier.padding(start = 6.dp),
-                    )
-                }
-            }
-        }
-        // ── 作者头部（X 的帖子详情顶部：大头像 + 名字 + @handle + 关注按钮）──
-        item {
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                CreatorAvatar(
-                    url = UrlProvider.iconUrl(baseUrl, post.service, post.creatorId),
-                    modifier = Modifier
-                        .size(48.dp)
-                        .clip(CircleShape)
-                        .clickable(onClick = onOpenCreator),
-                    contentDescription = androidx.compose.ui.res.stringResource(com.archive.app.R.string.author_avatar),
-                )
-                Column(
-                    Modifier
-                        .weight(1f)
-                        .padding(start = 12.dp),
-                ) {
-                    AppText(
-                        creatorName ?: post.creatorId,
-                        style = AppTextStyle.MAIN,
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    AppText(
-                        "@" + post.creatorId + " · " + post.service,
-                        style = AppTextStyle.SECONDARY,
-                        color = colors.textTertiary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                // 关注按钮（对应本应用的订阅）
-                AppButton(
-                    text = androidx.compose.ui.res.stringResource(
-                        if (isSubscribed) com.archive.app.R.string.subscribed
-                        else com.archive.app.R.string.subscribe,
-                    ),
-                    onClick = onToggleSubscribe,
-                    primary = !isSubscribed,
-                )
-            }
-        }
-
-        // 帖子翻译横幅（对照 X 译帖的「文A 翻译自英语 显示原文 ⚙」）：放在标题与正文上方，
-        // 译文由下面的标题 / 正文原地替换渲染，段落结构与原文严格对齐。
-        // 接口/提示词/采样参数在「我 → 设置 → 帖子翻译」里配。
-        item {
-            com.archive.app.ui.components.PostTranslationSection(
-                title = post.title,
-                contentHtml = post.contentHtml,
-            )
-        }
-
-        // ── 标题 / 正文文本（全宽，不缩进）──
-        item {
-            // 翻译开启时标题**原地替换**为译文（与正文同一次请求返回，不多打接口）
-            val translation: com.archive.app.ui.components.PostTranslationViewModel = hiltViewModel()
-            val translatedTitle by translation.translatedTitle.collectAsStateWithLifecycle()
-            Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
-                AppText(
-                    translatedTitle ?: post.title,
-                    style = AppTextStyle.TITLE,
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-                if (post.tags.isNotEmpty()) {
-                    LazyRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.padding(top = 8.dp),
+                    Column(
+                        Modifier
+                            .weight(1f)
+                            .padding(start = 12.dp),
                     ) {
-                        items(post.tags.size) { i -> SimpleTag(post.tags[i], post.service) }
+                        AppText(
+                            creatorName ?: post.creatorId,
+                            style = AppTextStyle.MAIN,
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        AppText(
+                            "@" + post.creatorId + " · " + post.service,
+                            style = AppTextStyle.SECONDARY,
+                            color = colors.textTertiary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    // 关注按钮（对应本应用的订阅）
+                    AppButton(
+                        text = androidx.compose.ui.res.stringResource(
+                            if (isSubscribed) com.archive.app.R.string.subscribed
+                            else com.archive.app.R.string.subscribe,
+                        ),
+                        onClick = onToggleSubscribe,
+                        primary = !isSubscribed,
+                    )
+                }
+            }
+
+            // 帖子翻译横幅（对照 X 译帖的「文A 翻译自英语 显示原文 ⚙」）：放在标题与正文上方，
+            // 译文由下面的标题 / 正文原地替换渲染，段落结构与原文严格对齐。
+            // 接口/提示词/采样参数在「我 → 设置 → 帖子翻译」里配。
+            item {
+                com.archive.app.ui.components.PostTranslationSection(
+                    title = post.title,
+                    contentHtml = post.contentHtml,
+                )
+            }
+
+            // ── 标题 / 正文文本（全宽，不缩进）──
+            item {
+                // 翻译开启时标题**原地替换**为译文（与正文同一次请求返回，不多打接口）
+                val translation: com.archive.app.ui.components.PostTranslationViewModel = hiltViewModel()
+                val translatedTitle by translation.translatedTitle.collectAsStateWithLifecycle()
+                Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+                    AppText(
+                        translatedTitle ?: post.title,
+                        style = AppTextStyle.TITLE,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    if (post.tags.isNotEmpty()) {
+                        LazyRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(top = 8.dp),
+                        ) {
+                            items(post.tags.size) { i -> SimpleTag(post.tags[i], post.service) }
+                        }
                     }
                 }
             }
-        }
 
-        // ── 主图（圆角全宽）──
-        mainImage?.let { file ->
-            val filePath = file.path ?: return@let
-            item {
-                ThumbImage(
-                    url = UrlProvider.thumbnailUrl(baseUrl, filePath),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 8.dp)
-                        .clickable { onOpenMedia(viewerItems.indexOfAttachment(file)) },
-                    contentDescription = file.name ?: post.title,
-                    blurredOverride = false,
-                    cornerRadius = 16,
-                    // 「详情页加载原图」开关（默认关）：开启时详情页直接取原图，
-                    // 关闭时只用缩略图，点进大图查看器仍会下载原图。
-                    originalUrl = if (settings.loadOriginalInDetail) {
-                        UrlProvider.fileUrl(baseUrl, filePath)
-                    } else null,
-                )
+            // ── 主图（圆角全宽）──
+            mainImage?.let { file ->
+                val filePath = file.path ?: return@let
+                item {
+                    ThumbImage(
+                        url = UrlProvider.thumbnailUrl(baseUrl, filePath),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 8.dp)
+                            .clickable { onOpenMedia(viewerItems.indexOfAttachment(file)) },
+                        contentDescription = file.name ?: post.title,
+                        blurredOverride = false,
+                        cornerRadius = 16,
+                        // 「详情页加载原图」开关（默认关）：开启时详情页直接取原图，
+                        // 关闭时只用缩略图，点进大图查看器仍会下载原图。
+                        originalUrl = if (settings.loadOriginalInDetail) {
+                            UrlProvider.fileUrl(baseUrl, filePath)
+                        } else null,
+                    )
+                }
             }
-        }
 
-        // ── 正文 HTML ──
-        if (post.contentHtml.isNotBlank()) {
-            item {
-                // 翻译开启时正文**原地替换**为译文 HTML：与原文走同一个渲染器，
-                // 段落划分、标题层级、列表符号与编号、换行因此和原文严格对齐
-                // （不再在下方追加一段排版独立的纯文本）
-                val translation: com.archive.app.ui.components.PostTranslationViewModel = hiltViewModel()
-                val translatedHtml by translation.translatedHtml.collectAsStateWithLifecycle()
-                HtmlText(
-                    html = translatedHtml ?: post.contentHtml,
-                    baseUrl = baseUrl,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-                )
+            // ── 正文 HTML ──
+            if (post.contentHtml.isNotBlank()) {
+                item {
+                    // 翻译开启时正文**原地替换**为译文 HTML：与原文走同一个渲染器，
+                    // 段落划分、标题层级、列表符号与编号、换行因此和原文严格对齐
+                    // （不再在下方追加一段排版独立的纯文本）
+                    val translation: com.archive.app.ui.components.PostTranslationViewModel = hiltViewModel()
+                    val translatedHtml by translation.translatedHtml.collectAsStateWithLifecycle()
+                    HtmlText(
+                        html = translatedHtml ?: post.contentHtml,
+                        baseUrl = baseUrl,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                    )
+                }
             }
-        }
 
-        if (post.previewOnly) {
+            if (post.previewOnly) {
+                item {
+                    AppText(
+                        androidx.compose.ui.res.stringResource(com.archive.app.R.string.preview_only_notice),
+                        style = AppTextStyle.SMALL,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                    )
+                }
+            }
+
+            // ── 时间行（灰色，对应 X 的「时间 · 查看次数」）──
             item {
                 AppText(
-                    androidx.compose.ui.res.stringResource(com.archive.app.R.string.preview_only_notice),
-                    style = AppTextStyle.SMALL,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                    buildString {
+                        append(Fmt.isoDate(post.published))
+                        post.edited?.let { append(" · 编辑于 ").append(Fmt.isoDate(it)) }
+                        if (media.isNotEmpty()) append(" · 附件 ").append(media.size).append(" 项")
+                    },
+                    style = AppTextStyle.SECONDARY,
+                    color = colors.textTertiary,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                 )
             }
-        }
 
-        // ── 时间行（灰色，对应 X 的「时间 · 查看次数」）──
-        item {
-            AppText(
-                buildString {
-                    append(Fmt.isoDate(post.published))
-                    post.edited?.let { append(" · 编辑于 ").append(Fmt.isoDate(it)) }
-                    if (media.isNotEmpty()) append(" · 附件 ").append(media.size).append(" 项")
-                },
-                style = AppTextStyle.SECONDARY,
-                color = colors.textTertiary,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-            )
-        }
-
-        // ── 操作行（对应 X 的回复/转发/喜欢/书签/分享，这里放真实可用的动作）──
-        item {
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(20.dp),
-            ) {
-                if (comments.isNotEmpty()) {
+            // ── 操作行（对应 X 的回复/转发/喜欢/书签/分享，这里放真实可用的动作）──
+            item {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(20.dp),
+                ) {
+                    if (comments.isNotEmpty()) {
+                        DetailAction(
+                            icon = LucideIcons.messages,
+                            text = comments.size.toString(),
+                            contentDescription = androidx.compose.ui.res.stringResource(com.archive.app.R.string.cd_comments),
+                            onClick = null,
+                        )
+                    }
                     DetailAction(
-                        icon = LucideIcons.messages,
-                        text = comments.size.toString(),
-                        contentDescription = androidx.compose.ui.res.stringResource(com.archive.app.R.string.cd_comments),
+                        icon = LucideIcons.folder,
+                        text = media.size.toString(),
+                        contentDescription = androidx.compose.ui.res.stringResource(com.archive.app.R.string.cd_attachments),
                         onClick = null,
                     )
-                }
-                DetailAction(
-                    icon = LucideIcons.folder,
-                    text = media.size.toString(),
-                    contentDescription = androidx.compose.ui.res.stringResource(com.archive.app.R.string.cd_attachments),
-                    onClick = null,
-                )
-                DetailAction(
-                    icon = LucideIcons.downloads,
-                    text = null,
-                    contentDescription = androidx.compose.ui.res.stringResource(com.archive.app.R.string.save_all_images),
-                    onClick = onDownloadAll,
-                )
-                DetailAction(
-                    icon = if (favoriteState) LucideIcons.favoritesFill else LucideIcons.favorites,
-                    text = null,
-                    contentDescription = androidx.compose.ui.res.stringResource(
-                    if (favoriteState) com.archive.app.R.string.unfavorite
-                    else com.archive.app.R.string.favorite,
-                ),
-                    tint = if (favoriteState) colors.primary else colors.textTertiary,
-                    onClick = {
-                        favoriteActions?.let { actions ->
-                            scope.launch { actions.toggle(favoriteRecord, fullPost = post.toTheirPost()) }
-                        }
-                    },
-                )
-                DetailAction(
-                    icon = LucideIcons.externalLink,
-                    text = null,
-                    contentDescription = androidx.compose.ui.res.stringResource(com.archive.app.R.string.cd_share),
-                    onClick = { share() },
-                )
-            }
-            AppDivider()
-        }
-
-        // ── 附件 ──
-        if (media.isNotEmpty()) {
-            item {
-                SectionHeader(
-                    androidx.compose.ui.res.stringResource(
-                        com.archive.app.R.string.section_attachments,
-                        media.size,
+                    DetailAction(
+                        icon = LucideIcons.downloads,
+                        text = null,
+                        contentDescription = androidx.compose.ui.res.stringResource(com.archive.app.R.string.save_all_images),
+                        onClick = onDownloadAll,
+                    )
+                    DetailAction(
+                        icon = if (favoriteState) LucideIcons.favoritesFill else LucideIcons.favorites,
+                        text = null,
+                        contentDescription = androidx.compose.ui.res.stringResource(
+                        if (favoriteState) com.archive.app.R.string.unfavorite
+                        else com.archive.app.R.string.favorite,
                     ),
-                )
-            }
-            // 视频：X 风格海报格（首帧 + 播放三角 + 时长角标），点开进统一媒体查看器
-            if (playableVideos.isNotEmpty()) {
-                item {
-                    Column(
-                        Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        playableVideos.chunked(2).forEach { rowItems ->
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                rowItems.forEach { entry ->
-                                    val url = entry.url ?: return@forEach
-                                    VideoPosterCell(
-                                        url = url,
-                                        contentDescription = entry.attachment.displayName(),
-                                        modifier = Modifier.weight(1f),
-                                        defaultAspectRatio = if (playableVideos.size == 1) 16f / 9f else 1f,
-                                    ) { onOpenMedia(viewerItems.indexOfAttachment(entry.attachment)) }
-                                }
-                                if (rowItems.size == 1 && playableVideos.size > 1) {
-                                    Box(Modifier.weight(1f))
-                                }
+                        tint = if (favoriteState) colors.primary else colors.textTertiary,
+                        onClick = {
+                            favoriteActions?.let { actions ->
+                                scope.launch { actions.toggle(favoriteRecord, fullPost = post.toTheirPost()) }
                             }
-                        }
-                    }
+                        },
+                    )
+                    // 一键复制本页文字（标题 + 正文 + 评论）：随手拿走整页原文，配合整页可自由选中
+                    DetailAction(
+                        icon = LucideIcons.copy,
+                        text = null,
+                        contentDescription = androidx.compose.ui.res.stringResource(
+                            com.archive.app.R.string.copy_page_text,
+                        ),
+                        onClick = { copyAllText() },
+                    )
+                    DetailAction(
+                        icon = LucideIcons.externalLink,
+                        text = null,
+                        contentDescription = androidx.compose.ui.res.stringResource(com.archive.app.R.string.cd_share),
+                        onClick = { share() },
+                    )
                 }
+                AppDivider()
             }
-            if (imageItems.isNotEmpty()) {
+
+            // ── 附件 ──
+            if (media.isNotEmpty()) {
                 item {
-                    Column(Modifier.padding(horizontal = 16.dp)) {
-                        imageItems.chunked(3).forEach { rowItems ->
-                            Row(
-                                Modifier
-                                    .fillMaxWidth()
-                                    .padding(bottom = 6.dp),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                rowItems.forEach { (attachment, imagePath) ->
-                                    Box(
-                                        Modifier
-                                            .weight(1f)
-                                            .aspectRatio(1f)
-                                            .pointerInput(imagePath) {
-                                                detectTapGestures(
-                                                    onLongPress = { longPressed = attachment },
-                                                    onTap = { onOpenMedia(viewerItems.indexOfAttachment(attachment)) },
-                                                )
-                                            },
-                                    ) {
-                                        ThumbImage(
-                                            url = UrlProvider.thumbnailUrl(baseUrl, imagePath),
-                                            modifier = Modifier.fillMaxSize(),
-                                            contentDescription = attachment.name
-                        ?: androidx.compose.ui.res.stringResource(com.archive.app.R.string.attachment_image),
-                                            blurredOverride = false,
-                                            originalUrl = if (settings.loadOriginalInDetail) {
-                                                UrlProvider.fileUrl(baseUrl, imagePath)
-                                            } else null,
-                                        )
+                    SectionHeader(
+                        androidx.compose.ui.res.stringResource(
+                            com.archive.app.R.string.section_attachments,
+                            media.size,
+                        ),
+                    )
+                }
+                // 视频：X 风格海报格（首帧 + 播放三角 + 时长角标），点开进统一媒体查看器
+                if (playableVideos.isNotEmpty()) {
+                    item {
+                        Column(
+                            Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            playableVideos.chunked(2).forEach { rowItems ->
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    rowItems.forEach { entry ->
+                                        val url = entry.url ?: return@forEach
+                                        VideoPosterCell(
+                                            url = url,
+                                            contentDescription = entry.attachment.displayName(),
+                                            modifier = Modifier.weight(1f),
+                                            defaultAspectRatio = if (playableVideos.size == 1) 16f / 9f else 1f,
+                                        ) { onOpenMedia(viewerItems.indexOfAttachment(entry.attachment)) }
+                                    }
+                                    if (rowItems.size == 1 && playableVideos.size > 1) {
+                                        Box(Modifier.weight(1f))
                                     }
                                 }
-                                repeat(3 - rowItems.size) { Box(Modifier.weight(1f)) }
                             }
                         }
                     }
                 }
-            }
-            nonImageMedia.forEachIndexed { mediaIndex, attachment ->
-                item(key = mediaKey(mediaIndex, attachment)) {
-                    val playbackUrl = UrlProvider.playbackUrl(baseUrl, attachment.path, attachment.tempUrl)
-                    // 其他格式（zip/pdf）没有"播放"概念，能否取得直链才是它们的状态依据；
-                    // 只按播放地址判会把"可下载但不可播放"的 deferred 附件误报成未导入
-                    val downloadUrl = UrlProvider.downloadUrl(
-                        baseUrl, attachment.path, attachment.tempDownloadUrl,
-                    )
-                    val expired = attachment.tempLinkExpired()
-                    Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
-                        if (attachment.kind() == MediaKind.AUDIO && playbackUrl != null && !expired) {
-                            AudioPlayer(
-                                name = attachment.displayName("audio"),
-                                url = playbackUrl,
-                            )
-                        }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            AppText(
-                                attachment.displayName(),
-                                style = AppTextStyle.SMALL,
-                                modifier = Modifier.weight(1f),
-                            )
-                            AppIconButton(
-                                onClick = { onDownload(attachment) },
-                                icon = LucideIcons.download,
-                                contentDescription = androidx.compose.ui.res.stringResource(
-                        com.archive.app.R.string.download_named,
-                        attachment.displayName(),
-                    ),
-                            )
-                        }
-                        val mediaHint = when {
-                            expired -> androidx.compose.ui.res.stringResource(
-                                com.archive.app.R.string.link_expired_long,
-                            )
-
-                            attachment.previewOnly -> androidx.compose.ui.res.stringResource(
-                                com.archive.app.R.string.link_preview_only_long,
-                            )
-
-                            attachment.kind() == MediaKind.FILE ->
-                                if (downloadUrl == null) androidx.compose.ui.res.stringResource(
-                                    com.archive.app.R.string.link_deferred_long,
-                                ) else null
-
-                            playbackUrl == null -> androidx.compose.ui.res.stringResource(
-                                com.archive.app.R.string.link_deferred_long,
-                            )
-                            else -> null
-                        }
-                        mediaHint?.let {
-                            AppText(
-                                it,
-                                style = AppTextStyle.SMALL,
-                                color = LocalPurrColors.current.textTertiary,
-                                modifier = Modifier.padding(top = 4.dp),
-                            )
+                if (imageItems.isNotEmpty()) {
+                    item {
+                        Column(Modifier.padding(horizontal = 16.dp)) {
+                            imageItems.chunked(3).forEach { rowItems ->
+                                Row(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .padding(bottom = 6.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    rowItems.forEach { (attachment, imagePath) ->
+                                        Box(
+                                            Modifier
+                                                .weight(1f)
+                                                .aspectRatio(1f)
+                                                .pointerInput(imagePath) {
+                                                    detectTapGestures(
+                                                        onLongPress = { longPressed = attachment },
+                                                        onTap = { onOpenMedia(viewerItems.indexOfAttachment(attachment)) },
+                                                    )
+                                                },
+                                        ) {
+                                            ThumbImage(
+                                                url = UrlProvider.thumbnailUrl(baseUrl, imagePath),
+                                                modifier = Modifier.fillMaxSize(),
+                                                contentDescription = attachment.name
+                            ?: androidx.compose.ui.res.stringResource(com.archive.app.R.string.attachment_image),
+                                                blurredOverride = false,
+                                                originalUrl = if (settings.loadOriginalInDetail) {
+                                                    UrlProvider.fileUrl(baseUrl, imagePath)
+                                                } else null,
+                                            )
+                                        }
+                                    }
+                                    repeat(3 - rowItems.size) { Box(Modifier.weight(1f)) }
+                                }
+                            }
                         }
                     }
                 }
+                nonImageMedia.forEachIndexed { mediaIndex, attachment ->
+                    item(key = mediaKey(mediaIndex, attachment)) {
+                        val playbackUrl = UrlProvider.playbackUrl(baseUrl, attachment.path, attachment.tempUrl)
+                        // 其他格式（zip/pdf）没有"播放"概念，能否取得直链才是它们的状态依据；
+                        // 只按播放地址判会把"可下载但不可播放"的 deferred 附件误报成未导入
+                        val downloadUrl = UrlProvider.downloadUrl(
+                            baseUrl, attachment.path, attachment.tempDownloadUrl,
+                        )
+                        val expired = attachment.tempLinkExpired()
+                        Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+                            if (attachment.kind() == MediaKind.AUDIO && playbackUrl != null && !expired) {
+                                AudioPlayer(
+                                    name = attachment.displayName("audio"),
+                                    url = playbackUrl,
+                                )
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                AppText(
+                                    attachment.displayName(),
+                                    style = AppTextStyle.SMALL,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                AppIconButton(
+                                    onClick = { onDownload(attachment) },
+                                    icon = LucideIcons.download,
+                                    contentDescription = androidx.compose.ui.res.stringResource(
+                            com.archive.app.R.string.download_named,
+                            attachment.displayName(),
+                        ),
+                                )
+                            }
+                            val mediaHint = when {
+                                expired -> androidx.compose.ui.res.stringResource(
+                                    com.archive.app.R.string.link_expired_long,
+                                )
+
+                                attachment.previewOnly -> androidx.compose.ui.res.stringResource(
+                                    com.archive.app.R.string.link_preview_only_long,
+                                )
+
+                                attachment.kind() == MediaKind.FILE ->
+                                    if (downloadUrl == null) androidx.compose.ui.res.stringResource(
+                                        com.archive.app.R.string.link_deferred_long,
+                                    ) else null
+
+                                playbackUrl == null -> androidx.compose.ui.res.stringResource(
+                                    com.archive.app.R.string.link_deferred_long,
+                                )
+                                else -> null
+                            }
+                            mediaHint?.let {
+                                AppText(
+                                    it,
+                                    style = AppTextStyle.SMALL,
+                                    color = LocalPurrColors.current.textTertiary,
+                                    modifier = Modifier.padding(top = 4.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+                if (externalLinks.isNotEmpty()) {
+                    item {
+                        AppText(
+                            androidx.compose.ui.res.stringResource(com.archive.app.R.string.external_links),
+                            style = AppTextStyle.SECONDARY,
+                            color = colors.textTertiary,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                        )
+                    }
+                    items(externalLinks.size, key = { "link-" + externalLinks[it].url }) { i ->
+                        ExternalLinkCard(link = externalLinks[i]) { pendingLink = externalLinks[i] }
+                    }
+                }
             }
-            if (externalLinks.isNotEmpty()) {
+
+            // ── 评论（对应 X 的回复列表样式）──
+            if (comments.isNotEmpty()) {
+                item {
+                    SectionHeader(
+                        androidx.compose.ui.res.stringResource(
+                            com.archive.app.R.string.section_comments,
+                            comments.size,
+                        ),
+                    )
+                }
+                items(shownComments.size) { i ->
+                    val comment = shownComments[i]
+                    CommentRow(comment = comment, baseUrl = baseUrl)
+                }
+            } else if (commentsError) {
                 item {
                     AppText(
-                        androidx.compose.ui.res.stringResource(com.archive.app.R.string.external_links),
+                        text = "评论加载失败",
+                        style = AppTextStyle.SECONDARY,
+                    )
+                }
+            } else {
+                // 站点对无评论的帖子返回 404（仓库层转成空列表），这里给个占位；
+                // DetailContent 只在 loading 结束后渲染，此时空列表就是真的没有评论
+                item {
+                    AppText(
+                        text = "暂无评论",
                         style = AppTextStyle.SECONDARY,
                         color = colors.textTertiary,
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                     )
                 }
-                items(externalLinks.size, key = { "link-" + externalLinks[it].url }) { i ->
-                    ExternalLinkCard(link = externalLinks[i]) { pendingLink = externalLinks[i] }
+            }
+
+            // ── 修订历史 ──
+            if (revisions.isNotEmpty()) {
+                item {
+                    SectionHeader(
+                        androidx.compose.ui.res.stringResource(
+                            com.archive.app.R.string.section_revisions,
+                            revisions.size,
+                        ),
+                    )
+                }
+                items(revisions.take(20).size) { i ->
+                    val rev = revisions.take(20)[i]
+                    AppListItem(
+                        title = androidx.compose.ui.res.stringResource(
+                            com.archive.app.R.string.revision_title,
+                            rev.revisionId,
+                            rev.title ?: androidx.compose.ui.res.stringResource(
+                                com.archive.app.R.string.revision_no_title,
+                            ),
+                        ),
+                        summary = listOfNotNull(
+                            rev.edited?.let {
+                                androidx.compose.ui.res.stringResource(
+                                    com.archive.app.R.string.revision_edited,
+                                    Fmt.isoDate(it),
+                                )
+                            },
+                            rev.published?.let {
+                                androidx.compose.ui.res.stringResource(
+                                    com.archive.app.R.string.revision_published,
+                                    Fmt.isoDate(it),
+                                )
+                            },
+                        ).joinToString(" · ").ifBlank { null },
+                        onClick = null,
+                    )
                 }
             }
-        }
 
-        // ── 评论（对应 X 的回复列表样式）──
-        if (comments.isNotEmpty()) {
-            item {
-                SectionHeader(
-                    androidx.compose.ui.res.stringResource(
-                        com.archive.app.R.string.section_comments,
-                        comments.size,
-                    ),
-                )
-            }
-            items(comments.take(50).size) { i ->
-                val comment = comments.take(50)[i]
-                CommentRow(comment = comment, baseUrl = baseUrl)
-            }
-        } else if (commentsError) {
-            item {
-                AppText(
-                    text = "评论加载失败",
-                    style = AppTextStyle.SECONDARY,
-                )
-            }
-        } else {
-            // 站点对无评论的帖子返回 404（仓库层转成空列表），这里给个占位；
-            // DetailContent 只在 loading 结束后渲染，此时空列表就是真的没有评论
-            item {
-                AppText(
-                    text = "暂无评论",
-                    style = AppTextStyle.SECONDARY,
-                    color = colors.textTertiary,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-                )
-            }
-        }
-
-        // ── 修订历史 ──
-        if (revisions.isNotEmpty()) {
-            item {
-                SectionHeader(
-                    androidx.compose.ui.res.stringResource(
-                        com.archive.app.R.string.section_revisions,
-                        revisions.size,
-                    ),
-                )
-            }
-            items(revisions.take(20).size) { i ->
-                val rev = revisions.take(20)[i]
-                AppListItem(
-                    title = androidx.compose.ui.res.stringResource(
-                        com.archive.app.R.string.revision_title,
-                        rev.revisionId,
-                        rev.title ?: androidx.compose.ui.res.stringResource(
-                            com.archive.app.R.string.revision_no_title,
-                        ),
-                    ),
-                    summary = listOfNotNull(
-                        rev.edited?.let {
-                            androidx.compose.ui.res.stringResource(
-                                com.archive.app.R.string.revision_edited,
-                                Fmt.isoDate(it),
-                            )
-                        },
-                        rev.published?.let {
-                            androidx.compose.ui.res.stringResource(
-                                com.archive.app.R.string.revision_published,
-                                Fmt.isoDate(it),
-                            )
-                        },
-                    ).joinToString(" · ").ifBlank { null },
-                    onClick = null,
-                )
-            }
-        }
-
-        // ── 上一篇 / 下一篇 ──
-        if (post.prev != null || post.next != null) {
-            item {
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    post.prev?.let {
-                        AppButton(
-                        androidx.compose.ui.res.stringResource(com.archive.app.R.string.prev_post),
-                        { onOpenPost(it) },
-                        Modifier.weight(1f),
-                        primary = false,
-                    )
-                    }
-                    post.next?.let {
-                        AppButton(
-                        androidx.compose.ui.res.stringResource(com.archive.app.R.string.next_post),
-                        { onOpenPost(it) },
-                        Modifier.weight(1f),
-                        primary = false,
-                    )
+            // ── 上一篇 / 下一篇 ──
+            if (post.prev != null || post.next != null) {
+                item {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        post.prev?.let {
+                            AppButton(
+                            androidx.compose.ui.res.stringResource(com.archive.app.R.string.prev_post),
+                            { onOpenPost(it) },
+                            Modifier.weight(1f),
+                            primary = false,
+                        )
+                        }
+                        post.next?.let {
+                            AppButton(
+                            androidx.compose.ui.res.stringResource(com.archive.app.R.string.next_post),
+                            { onOpenPost(it) },
+                            Modifier.weight(1f),
+                            primary = false,
+                        )
+                        }
                     }
                 }
             }
