@@ -85,7 +85,12 @@ import androidx.compose.foundation.shape.CircleShape
 import com.archive.app.ui.design.AppDivider
 import com.archive.app.ui.LocalAppSettings
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import com.archive.app.ui.components.ImageAction
 import com.archive.app.ui.components.ImageActionsDialog
 import com.archive.app.ui.design.AppScaffold
@@ -538,6 +543,17 @@ private fun DetailContent(
         thumbPath = post.file?.path ?: post.attachments.firstOrNull()?.path,
     )
 
+    // ── 左右滑动切换上一篇 / 下一篇 ──
+    // 手指从右往左滑（向左）→ 下一篇；从左往右滑 → 上一篇。拖动距离超过阈值才触发，
+    // 屏幕左右边缘约 24dp 内开始的滑动让给系统返回手势。正文文字的短滑动不会被
+    // SelectionContainer 拦截（它只消费长按选区后的拖动），点击/长按手势也不受影响。
+    var swipeTotalDragX by remember { mutableStateOf(0f) }
+    var swipeStartInEdgeZone by remember { mutableStateOf(false) }
+    var contentWidthPx by remember { mutableStateOf(0) }
+    val swipeThresholdPx = with(LocalDensity.current) { 110.dp.toPx() }
+    val swipeEdgeZonePx = with(LocalDensity.current) { 24.dp.toPx() }
+    val hapticFeedback = LocalHapticFeedback.current
+
     fun share() {
         val link = settings.baseUrl.trimEnd('/') + "/" + post.service + "/user/" +
             post.creatorId + "/post/" + post.postId
@@ -584,7 +600,39 @@ private fun DetailContent(
     //   「复制本页文字」（copyAllText，不依赖组合状态，未滚到的评论也会带上）。
     SelectionContainer {
         LazyColumn(
-            Modifier.fillMaxSize(),
+            Modifier
+                .fillMaxSize()
+                .onSizeChanged { contentWidthPx = it.width }
+                .pointerInput(post.postId, post.prev, post.next, swipeThresholdPx, swipeEdgeZonePx) {
+                    detectHorizontalDragGestures(
+                        onDragStart = { start ->
+                            swipeStartInEdgeZone = contentWidthPx > 0 &&
+                                (start.x < swipeEdgeZonePx || start.x > contentWidthPx - swipeEdgeZonePx)
+                            swipeTotalDragX = 0f
+                        },
+                        onHorizontalDrag = { _, dragAmount -> swipeTotalDragX += dragAmount },
+                        onDragEnd = {
+                            when {
+                                !swipeStartInEdgeZone &&
+                                    swipeTotalDragX <= -swipeThresholdPx &&
+                                    post.next != null -> {
+                                    // 从右往左滑 → 下一篇
+                                    hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    onOpenPost(post.next)
+                                }
+                                !swipeStartInEdgeZone &&
+                                    swipeTotalDragX >= swipeThresholdPx &&
+                                    post.prev != null -> {
+                                    // 从左往右滑 → 上一篇
+                                    hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    onOpenPost(post.prev)
+                                }
+                            }
+                            swipeTotalDragX = 0f
+                        },
+                        onDragCancel = { swipeTotalDragX = 0f },
+                    )
+                },
             contentPadding = PaddingValues(top = topPadding, bottom = 24.dp),
         ) {
             // ── 离线归档提示条：网络加载失败、正文来自本地收藏全文缓存时明确告知 ──
