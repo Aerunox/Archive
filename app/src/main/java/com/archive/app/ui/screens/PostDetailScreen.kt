@@ -477,6 +477,17 @@ fun PostDetailScreen(
                             }
                         }
                     },
+                    onSwipeNavigateTo = { targetId ->
+                        // 滑动切篇的过渡已在本页播完（旧屏满屏占位）：给本次导航打标记，
+                        // NavHost 对它用瞬时转场，避免再叠一次滑入滑出露出空白底色
+                        navController.currentBackStackEntry?.savedStateHandle
+                            ?.set(Routes.KEY_SWIPE_NAVIGATED, true)
+                        navController.navigate(Routes.post(post.service, post.creatorId, targetId)) {
+                            popUpTo(Routes.post(post.service, post.creatorId, post.postId)) {
+                                inclusive = true
+                            }
+                        }
+                    },
                 )
             }
         }
@@ -500,6 +511,7 @@ private fun DetailContent(
     onDownload: (Attachment) -> Unit,
     onOpenCreator: () -> Unit,
     onOpenPost: (String) -> Unit,
+    onSwipeNavigateTo: (String) -> Unit,
 ) {
     val media = listOfNotNull(post.file) + post.attachments
     // 图片必须有 path 才能取缩略图与原图（站点未导入的 deferred 附件没有 path）
@@ -679,7 +691,7 @@ private fun DetailContent(
                                                 sideSign * contentWidthPx,
                                                 tween(durationMillis = 150),
                                             )
-                                            onOpenPost(neighbor)
+                                            onSwipeNavigateTo(neighbor)
                                         }
                                     } else {
                                         // 未达阈值 / 无相邻篇：弹回原位

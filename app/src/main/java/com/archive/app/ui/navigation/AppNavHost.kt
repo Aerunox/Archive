@@ -31,6 +31,8 @@ import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import com.archive.app.ui.design.lucide.LucideIcons
@@ -72,6 +74,13 @@ object Routes {
     fun post(service: String, creatorId: String, postId: String) = "post/$service/$creatorId/$postId"
     fun viewer(service: String, creatorId: String, postId: String, index: Int) =
         "viewer/$service/$creatorId/$postId?index=$index"
+
+    /**
+     * 帖子详情「滑动切前后篇」提交导航时的标记：滑动动画已在本页内播完
+     * （旧屏满屏占位、新屏也是加载态），NavHost 对带标记的转场用瞬时切换，
+     * 避免再叠加一次滑入滑出、中间露出空白底色。
+     */
+    const val KEY_SWIPE_NAVIGATED = "archive.swipe.navigated"
 }
 
 
@@ -94,12 +103,22 @@ fun AppNavHost(
                 startDestination = Routes.MAIN,
                 // 进入二级页面：新页从右滑入，旧页向左退让（视差），形成明确的层级推进感
                 enterTransition = {
-                    slideInHorizontally(animationSpec = tween(300, easing = FastOutSlowInEasing)) { it } +
-                        fadeIn(tween(240))
+                    if (initialState.savedStateHandle.get<Boolean>(Routes.KEY_SWIPE_NAVIGATED) == true) {
+                        // 滑动切篇：旧屏已在本页内滑满占位，直接用新屏（加载态）盖上，无缝衔接
+                        EnterTransition.None
+                    } else {
+                        slideInHorizontally(animationSpec = tween(300, easing = FastOutSlowInEasing)) { it } +
+                            fadeIn(tween(240))
+                    }
                 },
                 exitTransition = {
-                    slideOutHorizontally(animationSpec = tween(300, easing = FastOutSlowInEasing)) { -it / 4 } +
-                        fadeOut(tween(240))
+                    if (initialState.savedStateHandle.get<Boolean>(Routes.KEY_SWIPE_NAVIGATED) == true) {
+                        // 被滑动离开的屏保持满屏占位不动，等待被新屏盖住后移除
+                        ExitTransition.None
+                    } else {
+                        slideOutHorizontally(animationSpec = tween(300, easing = FastOutSlowInEasing)) { -it / 4 } +
+                            fadeOut(tween(240))
+                    }
                 },
                 // 普通返回（点返回箭头 / 非手势返回）：当前页向右滑出，上一页从左滑回
                 popEnterTransition = {
