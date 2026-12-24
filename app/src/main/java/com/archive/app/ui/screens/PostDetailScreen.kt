@@ -136,7 +136,7 @@ class PostDetailViewModel @Inject constructor(
     /** 错误消息需要本地化，这里只要一个 Context 用来取字符串。 */
     @dagger.hilt.android.qualifiers.ApplicationContext
     private val context: android.content.Context,
-    savedStateHandle: SavedStateHandle,
+    private val savedStateHandle: SavedStateHandle,
     private val postRepository: PostRepository,
     private val localStore: LocalStore,
     settingsRepository: SettingsRepository,
@@ -147,6 +147,7 @@ class PostDetailViewModel @Inject constructor(
     private val downloadEnqueuer: DownloadEnqueuer,
     private val favoriteActions: com.archive.app.data.repo.FavoriteActions,
     private val displayNames: com.archive.app.data.repo.DisplayNames,
+    private val postSequenceStore: com.archive.app.data.PostSequenceStore,
 ) : ViewModel() {
 
     /** 作者显示名（本地作者库命中时用真实名字，否则用 id）与订阅状态。 */
@@ -170,6 +171,31 @@ class PostDetailViewModel @Inject constructor(
     val service: String = savedStateHandle.get<String>("service") ?: ""
     val creatorId: String = savedStateHandle.get<String>("creatorId") ?: ""
     val postId: String = savedStateHandle.get<String>("postId") ?: ""
+
+    // ── 列表顺序切篇上下文（从首页信息流 / 搜索结果打开时才有）──
+    // 打开时来源列表把「帖子顺序快照 + 点击下标」存进 PostSequenceStore 并通过路由
+    // 传 seq/pos；有上下文时左右滑动与前后篇按钮沿该顺序切篇，否则沿用站点返回的
+    // 作者前后篇（作者页打开的场景，正是用户想要的作者顺序）。
+    private val sequenceKey: String = savedStateHandle.get<String>("seq") ?: ""
+    private val sequencePos: Int = savedStateHandle.get<Int>("pos") ?: -1
+    private val sequence: List<com.archive.app.data.PostRef>? =
+        if (sequenceKey.isBlank()) null else postSequenceStore.get(sequenceKey)
+
+    /** 是否处于列表顺序切篇上下文。 */
+    val feedContext: Boolean get() = sequence != null && sequencePos >= 0
+
+    /**
+     * 沿列表顺序的相邻篇完整路由；[direction] -1 = 上一篇，+1 = 下一篇。
+     * 不在列表上下文 / 已到序列边界时返回 null（滑动原地弹回，不会跳去作者的其他帖子）。
+     */
+    fun feedNeighborRoute(direction: Int): String? {
+        if (!feedContext) return null
+        val target = sequencePos + direction
+        val ref = sequence!!.getOrNull(target) ?: return null
+        return com.archive.app.ui.navigation.Routes.post(
+            ref.service, ref.creatorId, ref.postId, sequenceKey, target,
+        )
+    }
 
     val detail = MutableStateFlow<Result<PostDetail>?>(null)
     val comments = MutableStateFlow<List<PostComment>>(emptyList())
@@ -477,12 +503,15 @@ fun PostDetailScreen(
                             }
                         }
                     },
-                    onSwipeNavigateTo = { targetId ->
+                    feedContext = viewModel.feedContext,
+                    feedPrevRoute = viewModel.feedNeighborRoute(-1),
+                    feedNextRoute = viewModel.feedNeighborRoute(+1),
+                    onSwipeNavigateTo = { targetRoute ->
                         // 滑动切篇的过渡已在本页播完（旧屏满屏占位）：给本次导航打标记，
                         // NavHost 对它用瞬时转场，避免再叠一次滑入滑出露出空白底色
                         navController.currentBackStackEntry?.savedStateHandle
                             ?.set(Routes.KEY_SWIPE_NAVIGATED, true)
-                        navController.navigate(Routes.post(post.service, post.creatorId, targetId)) {
+                        navController.navigate(targetRoute) {
                             popUpTo(Routes.post(post.service, post.creatorId, post.postId)) {
                                 inclusive = true
                             }
@@ -512,6 +541,10 @@ private fun DetailContent(
     onOpenCreator: () -> Unit,
     onOpenPost: (String) -> Unit,
     onSwipeNavigateTo: (String) -> Unit,
+    /** 列表顺序切篇上下文：true 时滑动与前后篇按钮沿打开它的那个列表顺序切篇。 */
+    feedContext: Boolean,
+    feedPrevRoute: String?,
+    feedNextRoute: String?,
 ) {
     val media = listOfNotNull(post.file) + post.attachments
     // 图片必须有 path 才能取缩略图与原图（站点未导入的 deferred 附件没有 path）
@@ -581,7 +614,31 @@ private fun DetailContent(
     )
     val hapticFeedback = LocalHapticFeedback.current
 
-    fun swipeNeighborFor(side: Int): String? = if (side < 0) post.next else post.prev
+    /**
+     * 滑动方向的相邻篇**完整路由**：列表顺序上下文沿快照顺序（到边界即 null，
+     * 滑动原地弹回，不会跳出当前列表）；否则沿站点返回的作者前后篇。
+     */
+    fun swipeNeighborFor(side: Int): String? = if (feedContext) {
+        if (side < 0) feedNextRoute else feedPrevRoute
+    } else {
+        if (side < 0) {
+            post.next?.let { Routes.post(post.service, post.creatorId, it) }
+        } else {
+            post.prev?.let { Routes.post(post.service, post.creatorId, it) }
+        }
+    }
+
+    // 前后篇按钮的目标：与滑动同一个解析（列表顺序上下文沿列表，否则作者前后篇）
+    val prevAction: (() -> Unit)? = if (feedContext) {
+        feedPrevRoute?.let { { onSwipeNavigateTo(it) } }
+    } else {
+        post.prev?.let { { onOpenPost(it) } }
+    }
+    val nextAction: (() -> Unit)? = if (feedContext) {
+        feedNextRoute?.let { { onSwipeNavigateTo(it) } }
+    } else {
+        post.next?.let { { onOpenPost(it) } }
+    }
 
     fun share() {
         val link = settings.baseUrl.trimEnd('/') + "/" + post.service + "/user/" +
@@ -1175,8 +1232,8 @@ private fun DetailContent(
                 }
             }
 
-            // ── 上一篇 / 下一篇 ──
-            if (post.prev != null || post.next != null) {
+            // ── 上一篇 / 下一篇（列表顺序上下文沿列表切，否则沿作者前后篇）──
+            if (prevAction != null || nextAction != null) {
                 item {
                     Row(
                         Modifier
@@ -1184,18 +1241,18 @@ private fun DetailContent(
                             .padding(horizontal = 16.dp, vertical = 12.dp),
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        post.prev?.let {
+                        prevAction?.let {
                             AppButton(
                             androidx.compose.ui.res.stringResource(com.archive.app.R.string.prev_post),
-                            { onOpenPost(it) },
+                            it,
                             Modifier.weight(1f),
                             primary = false,
                         )
                         }
-                        post.next?.let {
+                        nextAction?.let {
                             AppButton(
                             androidx.compose.ui.res.stringResource(com.archive.app.R.string.next_post),
-                            { onOpenPost(it) },
+                            it,
                             Modifier.weight(1f),
                             primary = false,
                         )

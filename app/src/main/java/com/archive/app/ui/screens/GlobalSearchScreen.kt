@@ -10,6 +10,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.rememberLazyListState
+import com.archive.app.data.toRef
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -91,6 +93,7 @@ class SearchViewModel @Inject constructor(
     private val searchHistoryManager: SearchHistoryManager,
     private val favoriteSeqRepository: FavoriteSeqRepository,
     private val bookmarkManager: BookmarkManager,
+    private val postSequenceStore: com.archive.app.data.PostSequenceStore,
 ) : ViewModel() {
 
     enum class Tab { POSTS, CREATORS, ARCHIVE }
@@ -153,6 +156,11 @@ class SearchViewModel @Inject constructor(
 
     /** 云端收藏序号索引（「按收藏时间排序」用）。 */
     private var favedIndex: FavedSeqIndex = FavedSeqIndex.EMPTY
+
+    /** 打开详情前保存「当前结果列表的帖子顺序」：详情页滑动沿搜索结果顺序切篇。 */
+    fun savePostSequence(key: String, posts: List<PostSummary>) {
+        postSequenceStore.put(key, posts.map { it.toRef() })
+    }
 
     init {
         // 索引是异步拉取的：到手后按当前排序重排一次，用户不必再点一次排序
@@ -834,9 +842,9 @@ fun GlobalSearchScreen(
                     "输入关键词开始搜索\n· 帖子 / 创作者关键词、作者 ID、Fanbox 作者链接（粘贴即查是否收录）\n· 文件哈希反查：MD5 / SHA-256\n· 离线归档：在收藏过的帖子全文里搜索",
                 )
                 else -> when (state.tab) {
-                    SearchViewModel.Tab.POSTS -> PostsResults(state, navController)
+                    SearchViewModel.Tab.POSTS -> PostsResults(state, viewModel, navController)
                     SearchViewModel.Tab.CREATORS -> CreatorsResults(state, settings.baseUrl, navController)
-                    SearchViewModel.Tab.ARCHIVE -> ArchiveResults(state, navController)
+                    SearchViewModel.Tab.ARCHIVE -> ArchiveResults(state, viewModel, navController)
                     }
             }
         }
@@ -844,9 +852,15 @@ fun GlobalSearchScreen(
 }
 
 @Composable
-private fun PostsResults(state: SearchViewModel.UiState, navController: NavHostController) {
+private fun PostsResults(
+    state: SearchViewModel.UiState,
+    viewModel: SearchViewModel,
+    navController: NavHostController,
+) {
+    val listState = rememberLazyListState()
     LazyColumn(
         Modifier.fillMaxSize().appListModifier(),
+        state = listState,
         contentPadding = PaddingValues(bottom = 24.dp),
     ) {
         if (state.postResults.isEmpty() && state.discordHits.isEmpty()) {
@@ -861,7 +875,15 @@ private fun PostsResults(state: SearchViewModel.UiState, navController: NavHostC
         ) { i ->
             val post = state.postResults[i]
             PostCard(post = post) {
-                navController.navigate(Routes.post(post.service, post.creatorId, post.postId))
+                // 保存搜索结果顺序快照：详情页滑动沿搜索结果顺序切篇
+                viewModel.savePostSequence("global-posts", state.postResults)
+                val pos = state.postResults.indexOfFirst {
+                    it.service == post.service &&
+                        it.creatorId == post.creatorId && it.postId == post.postId
+                }
+                navController.navigate(
+                    Routes.post(post.service, post.creatorId, post.postId, "global-posts", pos),
+                )
             }
         }
         if (state.discordHits.isNotEmpty()) {
@@ -888,9 +910,15 @@ private fun PostsResults(state: SearchViewModel.UiState, navController: NavHostC
 }
 
 @Composable
-private fun ArchiveResults(state: SearchViewModel.UiState, navController: NavHostController) {
+private fun ArchiveResults(
+    state: SearchViewModel.UiState,
+    viewModel: SearchViewModel,
+    navController: NavHostController,
+) {
+    val listState = rememberLazyListState()
     LazyColumn(
         Modifier.fillMaxSize().appListModifier(),
+        state = listState,
         contentPadding = PaddingValues(bottom = 24.dp),
     ) {
         if (state.archiveResults.isEmpty()) {
@@ -905,7 +933,15 @@ private fun ArchiveResults(state: SearchViewModel.UiState, navController: NavHos
         ) { i ->
             val post = state.archiveResults[i]
             PostCard(post = post) {
-                navController.navigate(Routes.post(post.service, post.creatorId, post.postId))
+                // 保存离线归档匹配顺序快照：详情页滑动沿该顺序切篇
+                viewModel.savePostSequence("global-archive", state.archiveResults)
+                val pos = state.archiveResults.indexOfFirst {
+                    it.service == post.service &&
+                        it.creatorId == post.creatorId && it.postId == post.postId
+                }
+                navController.navigate(
+                    Routes.post(post.service, post.creatorId, post.postId, "global-archive", pos),
+                )
             }
         }
     }

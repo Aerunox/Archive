@@ -67,11 +67,21 @@ object Routes {
     /** 帖子翻译设置（我 → 设置 → 帖子翻译）：AI 接口、提示词与采样参数。 */
     const val TRANSLATION = "translation"
     const val CREATOR = "creator/{service}/{creatorId}"
-    const val POST = "post/{service}/{creatorId}/{postId}"
+
+    /**
+     * 帖子详情。可选查询参数：
+     * - `seq`：打开来源的「列表顺序快照」键（PostSequenceStore），存在时详情页的
+     *   左右滑动 / 前后篇按钮沿该列表顺序切篇；
+     * - `pos`：打开时该帖在快照里的下标。
+     * 均缺省（直接从作者页打开）时沿用站点返回的作者前后篇。
+     */
+    const val POST = "post/{service}/{creatorId}/{postId}?seq={seq}&pos={pos}"
     const val VIEWER = "viewer/{service}/{creatorId}/{postId}?index={index}"
 
     fun creator(service: String, creatorId: String) = "creator/$service/$creatorId"
     fun post(service: String, creatorId: String, postId: String) = "post/$service/$creatorId/$postId"
+    fun post(service: String, creatorId: String, postId: String, seq: String, pos: Int) =
+        "post/$service/$creatorId/$postId?seq=$seq&pos=$pos"
     fun viewer(service: String, creatorId: String, postId: String, index: Int) =
         "viewer/$service/$creatorId/$postId?index=$index"
 
@@ -179,6 +189,8 @@ fun AppNavHost(
                 navArgument("service") { type = NavType.StringType },
                 navArgument("creatorId") { type = NavType.StringType },
                 navArgument("postId") { type = NavType.StringType },
+                navArgument("seq") { type = NavType.StringType; defaultValue = "" },
+                navArgument("pos") { type = NavType.IntType; defaultValue = -1 },
             ),
         ) { entry ->
             PostDetailScreen(

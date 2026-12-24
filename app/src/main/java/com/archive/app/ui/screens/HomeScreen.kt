@@ -44,6 +44,7 @@ import androidx.paging.compose.LazyPagingItems
 import androidx.paging.compose.collectAsLazyPagingItems
 import androidx.paging.compose.itemKey
 import com.archive.core.store.SettingsManager
+import com.archive.app.data.toRef
 import com.archive.data.repository.BookmarkManager
 import com.archive.data.repository.CreatorSubscriptionRepository
 import com.archive.app.data.repo.FavoriteSeqRepository
@@ -102,7 +103,14 @@ class HomeViewModel @Inject constructor(
     private val settingsManager: SettingsManager,
     private val favoriteSeqRepository: FavoriteSeqRepository,
     creatorSubscriptionRepository: CreatorSubscriptionRepository,
+    private val postSequenceStore: com.archive.app.data.PostSequenceStore,
 ) : ViewModel() {
+
+    /** 打开详情前保存「当前列表的帖子顺序」：详情页滑动沿打开它的那个列表切篇。 */
+    fun savePostSequence(key: String, posts: List<PostSummary>) {
+        postSequenceStore.put(key, posts.map { it.toRef() })
+    }
+
 
     val unreadNotifications: StateFlow<Int> =
         creatorSubscriptionRepository.observeUnreadCount()
@@ -229,8 +237,13 @@ fun HomeScreen(
     // 状态取自根组件，退出多选即自动恢复。
     val selectionScoped = isPostSelectionActive()
 
-    // 回到顶部 / 返回刷新判定都要用滚动状态，先于 EnterRefreshEffect 声明
+    // 回到顶部 / 返回刷新判定都要用滚动状态，先于 EnterRefreshEffect 声明。
+    // 信息流与站内搜索结果各自独立一份滚动状态：共用的话，搜索里滚过的位置会
+    // 污染信息流（关掉搜索后信息流跳到搜索的滚动位置），反之亦然。
     val gridState = rememberLazyGridState()
+    val searchGridState = rememberLazyGridState()
+    // 站内搜索模式：输入满 3 字即展示搜索结果（回到顶部按钮也要按它切换绑定）
+    val searching = searchActive && query.trim().length >= 3
     // 每次进入（切回本标签 / 从帖子详情返回）自动刷新。**仅当停留在列表顶部时才刷新**：
     // 无占位分页整页重载后只呈现第一页，深处看完作品返回会把阅读位置打回开头，非常打断阅读；
     // 深处返回保持已加载内容与位置不动，想看新内容回到顶部再进或用下拉刷新。
@@ -240,6 +253,8 @@ fun HomeScreen(
     val bottomBarState = LocalBottomBarScrollState.current
         ?: rememberAppBottomBarScrollState()
     val scrollToTop = rememberGridScrollToTopState(gridState, onReachTop = { bottomBarState?.show() })
+    // 搜索结果独立的回到顶部状态（与独立滚动状态配套）
+    val searchScrollToTop = rememberGridScrollToTopState(searchGridState, onReachTop = { bottomBarState?.show() })
     AppScaffold(
     ) { padding ->
         ProvideBottomBarScrollState(bottomBarState) {
@@ -337,18 +352,30 @@ fun HomeScreen(
                     )
                 }
 
-                val searching = searchActive && query.trim().length >= 3
                 if (searching) {
                     val results = viewModel.searchResults.collectAsLazyPagingItems()
                     PostsGridOrList(
-                        gridState = gridState,
+                        gridState = searchGridState,
                         items = results,
                         sorted = sortedSearch,
                         isGrid = isGrid,
                         bottomPadding = padding.calculateBottomPadding(),
                         modifier = Modifier.weight(1f),
                         onOpen = { post ->
-                            navController.navigate(Routes.post(post.service, post.creatorId, post.postId))
+                            // 保存搜索结果顺序快照：详情页滑动沿搜索结果顺序切篇
+                            val list = if (sortedSearch.isNotEmpty()) {
+                                sortedSearch
+                            } else {
+                                results.itemSnapshotList.items
+                            }
+                            viewModel.savePostSequence("home-search", list)
+                            val pos = list.indexOfFirst {
+                                it.service == post.service &&
+                                    it.creatorId == post.creatorId && it.postId == post.postId
+                            }
+                            navController.navigate(
+                                Routes.post(post.service, post.creatorId, post.postId, "home-search", pos),
+                            )
                         },
                         onOpenCreator = { post ->
                             navController.navigate(Routes.creator(post.service, post.creatorId))
@@ -371,7 +398,21 @@ fun HomeScreen(
                             bottomPadding = padding.calculateBottomPadding(),
                             modifier = Modifier.fillMaxSize(),
                             onOpen = { post ->
-                                navController.navigate(Routes.post(post.service, post.creatorId, post.postId))
+                                // 保存当前信息流的帖子顺序快照：详情页滑动沿首页顺序
+                                // 切篇（而不是站点返回的作者前后篇）
+                                val list = if (sortedPosts.isNotEmpty()) {
+                                    sortedPosts
+                                } else {
+                                    items.itemSnapshotList.items
+                                }
+                                viewModel.savePostSequence("home-feed", list)
+                                val pos = list.indexOfFirst {
+                                    it.service == post.service &&
+                                        it.creatorId == post.creatorId && it.postId == post.postId
+                                }
+                                navController.navigate(
+                                    Routes.post(post.service, post.creatorId, post.postId, "home-feed", pos),
+                                )
                             },
                             onOpenCreator = { post ->
                                 navController.navigate(Routes.creator(post.service, post.creatorId))
@@ -383,9 +424,10 @@ fun HomeScreen(
                 }
             }
 
-            // 回到顶部：向下滚过若干行后出现在右下角（底栏之上）
+            // 回到顶部：向下滚过若干行后出现在右下角（底栏之上）；
+            // 搜索模式绑定搜索结果的滚动状态，与信息流各自独立
             ScrollToTopButton(
-                state = scrollToTop,
+                state = if (searching) searchScrollToTop else scrollToTop,
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .padding(end = 16.dp, bottom = padding.calculateBottomPadding() + 12.dp),
