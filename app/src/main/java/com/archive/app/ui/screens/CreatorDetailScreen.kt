@@ -712,10 +712,12 @@ private fun PostsPane(
                     }
                     items(
                         count = items.itemCount,
-                        key = items.itemKey { it.postId },
+                        key = { index ->
+                            val p = sortedPosts.getOrNull(index) ?: items.peek(index)
+                            if (p != null) "${p.service}/${p.creatorId}/${p.postId}" else "paging/$index"
+                        },
                         span = { GridItemSpan(1) },
                     ) { index ->
-                        items[index]
                         val post = sortedPosts.getOrNull(index) ?: items[index] ?: return@items
                         PostCard(
                             post = post,
@@ -746,9 +748,14 @@ private fun PostsPane(
                     } else if (items.itemCount == 0 && items.loadState.refresh is LoadState.NotLoading) {
                         item { AppEmptyState("该作者暂无帖子") }
                     }
-                    items(count = items.itemCount, key = items.itemKey { it.postId }) { index ->
-                        // 触碰 Paging 的条目只为让它继续预取下一页；渲染顺序用排序后的列表
-                        items[index]
+                    items(
+                        count = items.itemCount,
+                        key = { index ->
+                            val p = sortedPosts.getOrNull(index) ?: items.peek(index)
+                            if (p != null) "${p.service}/${p.creatorId}/${p.postId}" else "paging/$index"
+                        },
+                    ) { index ->
+                        // key 与渲染内容用同一取数规则；items[index] 同时触发 Paging 加载与预取
                         val post = sortedPosts.getOrNull(index) ?: items[index] ?: return@items
                         PostCard(
                             post = post,
@@ -1169,8 +1176,10 @@ private fun ReminderDialog(
     onDismiss: () -> Unit,
     onSave: (notify: Boolean, push: Boolean) -> Unit,
 ) {
-    var notifyOn by remember { mutableStateOf(notify) }
-    var pushOn by remember { mutableStateOf(push) }
+    // 订阅设置异步加载：弹窗已打开时值才从仓库返回，remember(notify/push) 跟随真实值刷新，
+    // 避免旧实现一直显示初始 false、一点保存就把真实提醒设置覆盖掉。
+    var notifyOn by remember(notify) { mutableStateOf(notify) }
+    var pushOn by remember(push) { mutableStateOf(push) }
     AppDialog(
         show = true,
         title = "更新提醒",

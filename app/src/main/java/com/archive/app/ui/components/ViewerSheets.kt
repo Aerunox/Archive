@@ -493,12 +493,28 @@ private fun shareText(context: Context, text: String) {
  */
 private suspend fun shareImage(context: Context, url: String, title: String?) {
     if (url.isBlank()) return
-    val file = com.archive.app.util.ShareFiles.cacheImage(context, url, title) ?: return
-    val uri = androidx.core.content.FileProvider.getUriForFile(
-        context,
-        context.packageName + ".fileprovider",
-        file,
-    )
+    val file = try {
+        com.archive.app.util.ShareFiles.cacheImage(context, url, title)
+    } catch (c: kotlinx.coroutines.CancellationException) {
+        throw c
+    } catch (t: Throwable) {
+        null
+    }
+    val uri = file?.let { f ->
+        runCatching {
+            androidx.core.content.FileProvider.getUriForFile(
+                context,
+                context.packageName + ".fileprovider",
+                f,
+            )
+        }.getOrNull()
+    }
+    if (uri == null) {
+        runCatching {
+            android.widget.Toast.makeText(context, "图片准备失败，请重试", android.widget.Toast.LENGTH_SHORT).show()
+        }
+        return
+    }
     val send = Intent(Intent.ACTION_SEND).apply {
         type = "image/*"
         putExtra(Intent.EXTRA_STREAM, uri)

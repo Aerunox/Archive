@@ -86,7 +86,7 @@ fun ProfileDto.toLinkDomain(): CreatorProfile? {
 }
 
 private fun PostDto.firstAttachment(): Attachment? {
-    file?.path?.let { return Attachment(file?.name, it) }
+    file?.path?.takeIf { it.isNotBlank() }?.let { return Attachment(file?.name, it) }
     val first = attachments.firstOrNull { !it.path.isNullOrBlank() } ?: return null
     return Attachment(first.name, first.path!!)
 }
@@ -177,7 +177,13 @@ fun com.archive.core.model.FileSearchPost.toSummaryForSearch(): com.archive.app.
         title = title?.takeIf { it.isNotBlank() } ?: "(无标题)",
         excerpt = com.archive.app.util.HtmlParser.htmlToPlainText(substring).take(160).takeIf { it.isNotBlank() },
         published = published,
-        cover = file?.let { f -> f.path?.let { com.archive.app.domain.Attachment(f.name, it) } },
+        cover = file?.let { f ->
+            f.path?.takeIf { it.isNotBlank() }?.let { path ->
+                com.archive.app.domain.Attachment(f.name, path)
+            }
+        } ?: attachments.orEmpty()
+            .firstOrNull { !it.path.isNullOrBlank() }
+            ?.let { com.archive.app.domain.Attachment(it.name, it.path!!) },
         previewOnly = file?.previewOnly ?: false,
     )
 }

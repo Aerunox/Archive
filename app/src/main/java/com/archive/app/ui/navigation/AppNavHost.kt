@@ -231,9 +231,13 @@ private fun clearCache(context: android.content.Context) {
         val repository = dagger.hilt.android.EntryPointAccessors
             .fromApplication(appContext, com.archive.app.ui.AppEntryPoint::class.java)
             .cacheRepository()
-        runCatching { repository.clearCache() }
+        val ok = runCatching { repository.clearCache() }.isSuccess
         withContext(Dispatchers.Main) {
-            android.widget.Toast.makeText(appContext, "缓存已清理", android.widget.Toast.LENGTH_SHORT).show()
+            android.widget.Toast.makeText(
+                appContext,
+                if (ok) "缓存已清理" else "清理缓存失败，请稍后重试",
+                android.widget.Toast.LENGTH_SHORT,
+            ).show()
         }
     }
 }

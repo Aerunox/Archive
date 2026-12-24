@@ -416,10 +416,14 @@ private fun PostsGridOrList(
         }
         items(
             count = items.itemCount,
-            key = items.itemKey { it.service + it.creatorId + it.postId },
+            // key 与下方渲染内容用同一个取数规则：刷新窗口里 sorted 尚未同步时，
+            // 不会出现「key 属于帖子 A、渲染的却是帖子 B」的错位。
+            key = { index ->
+                val p = sorted.getOrNull(index) ?: items.peek(index)
+                if (p != null) "p/${p.service}/${p.creatorId}/${p.postId}" else "paging/$index"
+            },
         ) { index ->
             // 触碰 Paging 的条目只为让它继续预取下一页；渲染顺序用排序后的列表
-            items[index]
             val post = sorted.getOrNull(index) ?: items[index] ?: return@items
             Box(Modifier.animateItem()) {
                 PostCard(

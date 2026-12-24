@@ -196,13 +196,21 @@ class CacheRepository @Inject constructor(
 
     private fun downloadCollections(): List<android.net.Uri> = listOf(
         MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-        MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+        // 非媒体附件（PDF / ZIP / 音频等）默认写到 Download/Pawchive（MediaStore.Downloads），
+        // 之前漏掉这个集合，导致存储页的「下载文件大小」和「删除下载文件」不含这些附件。
+        MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
     )
 
     /** 按扩展名判断是否为本应用下载的媒体产物（与 DownloadType.IMAGE/VIDEO/ATTACHMENT 覆盖面一致）。 */
     private fun isDownloadableMediaName(name: String): Boolean {
         val ext = name.substringAfterLast('.', "").lowercase()
-        return ext in setOf("jpg", "jpeg", "png", "gif", "webp", "bmp", "avif", "mp4", "mkv", "webm", "mov", "zip", "pdf")
+        return ext in setOf(
+            "jpg", "jpeg", "png", "gif", "webp", "bmp", "avif",
+            "mp4", "mkv", "webm", "mov", "m4v",
+            "mp3", "m4a", "wav", "ogg", "flac", "aac", "opus",
+            "zip", "pdf",
+        )
     }
 
     private fun dirSize(dir: File?): Long {

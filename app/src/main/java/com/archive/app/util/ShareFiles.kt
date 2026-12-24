@@ -20,7 +20,10 @@ object ShareFiles {
             val bytes = fetch(url) ?: return@withContext null
             val dir = File(context.cacheDir, "share").apply { mkdirs() }
             dir.listFiles()?.forEach { it.delete() }
-            File(dir, fileName(title, url)).apply { writeBytes(bytes) }
+            // 磁盘满 / 目录不可写等 IO 异常返回 null，不让分享协程未捕获崩溃
+            runCatching {
+                File(dir, fileName(title, url)).apply { writeBytes(bytes) }
+            }.getOrNull()
         }
 
     private fun fetch(url: String): ByteArray? = runCatching {
@@ -32,7 +35,9 @@ object ShareFiles {
                 // Content-Length 预检超限直接失败
                 val len = response.body.contentLength()
                 if (len > MAX_SHARE_BYTES) return@use null
-                response.body.bytes()
+                val bytes = response.body.bytes()
+                // chunked 等响应没有 Content-Length：读完后再做一次上限兜底
+                if (bytes.size.toLong() > MAX_SHARE_BYTES) null else bytes
             }
     }.getOrNull()
 
@@ -40,7 +45,14 @@ object ShareFiles {
     private fun fileName(title: String?, url: String): String {
         val raw = title?.takeIf { it.isNotBlank() }
             ?: url.substringAfterLast('/').substringBefore('?')
-        val cleaned = raw.replace(Regex("[^A-Za-z0-9._\\-\\u4e00-\\u9fff]"), "_").take(60)
+        val sanitized = raw.replace(Regex("[^A-Za-z0-9._\\-\\u4e00-\\u9fff]"), "_")
+        // 截断长度时保留扩展名，避免长文件名把 ".jpg" 截掉导致对方收到无扩展名文件
+        val ext = if (sanitized.lastIndexOf('.') > 0) sanitized.substringAfterLast('.').take(10) else ""
+        val cleaned = when {
+            sanitized.length <= 60 -> sanitized
+            ext.isNotBlank() -> sanitized.take(60 - ext.length - 1) + "." + ext
+            else -> sanitized.take(60)
+        }
         // cleaned 可能为空串（title 与 URL 末段同时为空/全非法），".jpg" 是隐藏文件
         return when {
             cleaned.contains('.') -> cleaned

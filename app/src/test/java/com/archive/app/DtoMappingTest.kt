@@ -1,6 +1,7 @@
 package com.archive.app
 
 import com.archive.app.data.toDetail
+import com.archive.app.data.toSummaryForSearch
 import com.archive.app.data.toDomain
 import com.archive.app.data.toSummary
 import com.archive.app.data.remote.CommentDto
@@ -156,5 +157,35 @@ class DtoMappingTest {
         val comment = json.decodeFromString(CommentDto.serializer(), payload).toDomain()!!
 
         assertEquals("84534108", comment.commenter)
+    }
+
+    /** file.path 为空字符串时不应拿它当封面，应回退到第一个有 path 的附件。 */
+    @Test
+    fun `summary cover falls back to attachment when file path is blank`() {
+        val payload = """
+            {"id":"1","user":"2","service":"patreon",
+             "file":{"name":"broken.mp4","path":""},
+             "attachments":[{"name":"cover.jpg","path":"/a/cover.jpg"}],
+             "substring":"s"}
+        """.trimIndent()
+        val dto = json.decodeFromString(PostDto.serializer(), payload)
+        assertEquals("/a/cover.jpg", dto.toSummary()!!.cover!!.path)
+    }
+
+    /** 哈希搜索的帖子在 file 缺 path 时同样回退到 attachments。 */
+    @Test
+    fun `file search summary cover falls back to attachments`() {
+        val post = com.archive.core.model.FileSearchPost(
+            fileId = 1L,
+            id = "100",
+            user = "u1",
+            service = "patreon",
+            title = "T",
+            substring = null,
+            published = null,
+            file = com.archive.core.model.PostFile(name = "f", path = ""),
+            attachments = listOf(com.archive.core.model.Attachment(name = "a.jpg", path = "/x/a.jpg")),
+        )
+        assertEquals("/x/a.jpg", post.toSummaryForSearch()!!.cover!!.path)
     }
 }

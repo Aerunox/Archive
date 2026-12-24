@@ -596,7 +596,7 @@ private fun PostsTab(
             ) {
             items(
                 state.items.size,
-                key = { state.items[it].service + state.items[it].user + state.items[it].id },
+                key = { state.items[it].let { f -> "${f.service}/${f.user}/${f.id}" } },
             ) { i ->
                 val post = state.items[i]
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -669,7 +669,7 @@ private fun CreatorsTab(
             state = listState,
             contentPadding = PaddingValues(bottom = bottomPadding + 12.dp),
         ) {
-            items(state.items.size, key = { state.items[it].service + state.items[it].id }) { i ->
+            items(state.items.size, key = { state.items[it].let { c -> "${c.service}/${c.id}" } }) { i ->
                 val creator = state.items[i]
                 FavoriteCreatorCard(
                     creator = creator,

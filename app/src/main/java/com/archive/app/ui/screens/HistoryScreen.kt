@@ -143,7 +143,7 @@ fun HistoryScreen(
             }
             items(
                 count = items.itemCount,
-                key = items.itemKey { it.entity.service + it.entity.creatorId + it.entity.postId },
+                key = items.itemKey { "${it.entity.service}/${it.entity.creatorId}/${it.entity.postId}" },
             ) { index ->
                 val entry = items[index]?.entity ?: return@items
                 PostCard(
