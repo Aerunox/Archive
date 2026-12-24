@@ -148,6 +148,7 @@ class PostDetailViewModel @Inject constructor(
     private val favoriteActions: com.archive.app.data.repo.FavoriteActions,
     private val displayNames: com.archive.app.data.repo.DisplayNames,
     private val postSequenceStore: com.archive.app.data.PostSequenceStore,
+    private val postDetailPrefetcher: com.archive.app.data.PostDetailPrefetcher,
 ) : ViewModel() {
 
     /** 作者显示名（本地作者库命中时用真实名字，否则用 id）与订阅状态。 */
@@ -197,6 +198,42 @@ class PostDetailViewModel @Inject constructor(
         )
     }
 
+    /** 上一次滑动提交传来的进场方向（-1 = 新页从左滑入，1 = 从右滑入，0 = 无）。 */
+    val swipeEnterSide: Int = postDetailPrefetcher.takePendingEnterSide()
+
+    /** 滑动提交 / 前后篇按钮导航前记录进场方向：新页从相反侧滑入，衔接成翻页效果。 */
+    fun prepareSwipeEnter(enterSide: Int) {
+        postDetailPrefetcher.setPendingEnterSide(enterSide)
+    }
+
+    /**
+     * 预取相邻篇详情（沿列表顺序或作者前后篇）写入缓存：
+     * 滑动切过去时新页命中缓存直接渲染，全程无加载动画。
+     */
+    fun prefetchNeighbor(direction: Int) {
+        val seq = sequence
+        val pos = sequencePos
+        val ref = if (seq != null && pos >= 0) {
+            seq.getOrNull(pos + direction)
+        } else {
+            detail.value?.getOrNull()?.let { p ->
+                (if (direction < 0) p.prev else p.next)?.let {
+                    com.archive.app.data.PostRef(service, creatorId, it)
+                }
+            }
+        } ?: return
+        prefetchRef(ref)
+    }
+
+    private fun prefetchRef(ref: com.archive.app.data.PostRef) {
+        viewModelScope.launch {
+            val key = "${ref.service}/${ref.creatorId}/${ref.postId}"
+            if (postDetailPrefetcher.hasFresh(key)) return@launch
+            runCatching { postRepository.detail(ref.service, ref.creatorId, ref.postId) }
+                .onSuccess { postDetailPrefetcher.put(key, it) }
+        }
+    }
+
     val detail = MutableStateFlow<Result<PostDetail>?>(null)
     val comments = MutableStateFlow<List<PostComment>>(emptyList())
 
@@ -234,8 +271,13 @@ class PostDetailViewModel @Inject constructor(
         viewModelScope.launch {
             loading.value = true
             showingArchived.value = false
-            var result = runCatching { postRepository.detail(service, creatorId, postId) }
-            if (result.isFailure) {
+            // 预取缓存命中（滑动切篇的常见路径）→ 直接渲染本帖，全程无加载态。
+            // 未命中（首次打开 / 缓存过期）走正常网络加载 + 离线归档兜底。
+            val cacheKey = "$service/$creatorId/$postId"
+            val cached = postDetailPrefetcher.get(cacheKey)
+            var result = cached?.let { Result.success(it) }
+                ?: runCatching { postRepository.detail(service, creatorId, postId) }
+            if (cached == null && result.isFailure) {
                 // 网络加载失败（断网 / 限流 / 站点不可达）→ 回退本地收藏全文缓存离线阅读。
                 // 回退成功时把原失败吞掉：用户要的是"能看"，失败原因进 logcat 即可。
                 val archived = runCatching { archivedDetail() }.getOrNull()
@@ -281,6 +323,10 @@ class PostDetailViewModel @Inject constructor(
             // comments 端点一旦被 Cloudflare 拦截，403 兜底拦截器过盾最坏要 30s——
             // 串行时这 30s 里整个详情页都在白屏转圈。
             loading.value = false
+            // 本帖就绪后预取相邻篇（沿列表顺序或作者前后篇）：
+            // 滑动切过去时内容已在缓存，直接显示下一页
+            prefetchNeighbor(-1)
+            prefetchNeighbor(+1)
         }
         // 评论区独立协程：有自己的 commentsError 状态位与占位 UI，慢/失败只影响评论区
         viewModelScope.launch {
@@ -506,11 +552,14 @@ fun PostDetailScreen(
                     feedContext = viewModel.feedContext,
                     feedPrevRoute = viewModel.feedNeighborRoute(-1),
                     feedNextRoute = viewModel.feedNeighborRoute(+1),
-                    onSwipeNavigateTo = { targetRoute ->
-                        // 滑动切篇的过渡已在本页播完（旧屏满屏占位）：给本次导航打标记，
-                        // NavHost 对它用瞬时转场，避免再叠一次滑入滑出露出空白底色
+                    enterSide = viewModel.swipeEnterSide,
+                    onPrefetchNeighbor = { direction -> viewModel.prefetchNeighbor(direction) },
+                    onSwipeNavigateTo = { targetRoute, enterSide ->
+                        // 滑动切篇的过渡已在本页内完成（旧屏停在滑动位置、新页顺势滑入）：
+                        // 给本次导航打标记（NavHost 用瞬时转场保持旧屏不动）并记录进场方向
                         navController.currentBackStackEntry?.savedStateHandle
                             ?.set(Routes.KEY_SWIPE_NAVIGATED, true)
+                        viewModel.prepareSwipeEnter(enterSide)
                         navController.navigate(targetRoute) {
                             popUpTo(Routes.post(post.service, post.creatorId, post.postId)) {
                                 inclusive = true
@@ -540,11 +589,14 @@ private fun DetailContent(
     onDownload: (Attachment) -> Unit,
     onOpenCreator: () -> Unit,
     onOpenPost: (String) -> Unit,
-    onSwipeNavigateTo: (String) -> Unit,
+    onSwipeNavigateTo: (String, Int) -> Unit,
+    onPrefetchNeighbor: (Int) -> Unit,
     /** 列表顺序切篇上下文：true 时滑动与前后篇按钮沿打开它的那个列表顺序切篇。 */
     feedContext: Boolean,
     feedPrevRoute: String?,
     feedNextRoute: String?,
+    /** 上一次滑动提交传来的进场方向：新页按它从相反侧滑入，衔接成连续翻页。 */
+    enterSide: Int,
 ) {
     val media = listOfNotNull(post.file) + post.attachments
     // 图片必须有 path 才能取缩略图与原图（站点未导入的 deferred 附件没有 path）
@@ -596,16 +648,17 @@ private fun DetailContent(
 
     // ── 左右滑动切换上一篇 / 下一篇（跟手过渡动画）──
     // 手指从右往左滑（向左）→ 下一篇；从左往右滑 → 上一篇。拖动时当前页实时跟随手指
-    // 平移，相邻篇一侧同步滑入「加载中」占位；松手超过阈值就滑出完成切换（随后打开
-    // 相邻篇），不足则弹回原位。该方向没有相邻篇时橡皮筋阻尼跟随、不显示占位。
-    // 屏幕左右边缘约 24dp 内开始的滑动让给系统返回手势；正文文字的短滑动不会被
-    // SelectionContainer 拦截（它只消费长按选区后的拖动），点击/长按手势也不受影响。
+    // 平移；松手超过阈值即切篇——旧屏停在滑动位置，新页（内容已预取）从相反侧滑入
+    // 盖上来，全程无加载动画、无空白帧；不足则弹回原位。该方向没有相邻篇时橡皮筋
+    // 阻尼跟随、不切换。屏幕左右边缘约 24dp 内开始的滑动让给系统返回手势。
     val swipeOffset = remember { Animatable(0f) }
     var swipeTotalDragX by remember { mutableStateOf(0f) }
     var swipeSide by remember { mutableStateOf(0) } // -1 = 下一篇方向，1 = 上一篇方向，0 = 未定
     var swipeStartInEdgeZone by remember { mutableStateOf(false) }
     var swipeSettling by remember { mutableStateOf(false) }
     var contentWidthPx by remember { mutableStateOf(0) }
+    // 进场滑入只播一次（上一次滑动提交把方向传过来，新页从相反侧滑入衔接成连续翻页）
+    var entrySlidePlayed by remember { mutableStateOf(false) }
     val swipeThresholdPx = with(LocalDensity.current) { 110.dp.toPx() }
     val swipeEdgeZonePx = with(LocalDensity.current) { 24.dp.toPx() }
     val swipeSpringSpec = spring<Float>(
@@ -630,14 +683,25 @@ private fun DetailContent(
 
     // 前后篇按钮的目标：与滑动同一个解析（列表顺序上下文沿列表，否则作者前后篇）
     val prevAction: (() -> Unit)? = if (feedContext) {
-        feedPrevRoute?.let { { onSwipeNavigateTo(it) } }
+        feedPrevRoute?.let { { onSwipeNavigateTo(it, -1) } }
     } else {
         post.prev?.let { { onOpenPost(it) } }
     }
     val nextAction: (() -> Unit)? = if (feedContext) {
-        feedNextRoute?.let { { onSwipeNavigateTo(it) } }
+        feedNextRoute?.let { { onSwipeNavigateTo(it, 1) } }
     } else {
         post.next?.let { { onOpenPost(it) } }
+    }
+
+    // 进场滑入：本页以滑动结束时的相反方向出现，顺势滑回原位——与上一页的滑出
+    // 首尾相接，观感就是连续的翻页。内容来自预取缓存，直接显示无加载态。
+    LaunchedEffect(enterSide, contentWidthPx) {
+        if (enterSide == 0 || entrySlidePlayed || contentWidthPx <= 0) return@LaunchedEffect
+        entrySlidePlayed = true
+        swipeSettling = true
+        swipeOffset.snapTo(enterSide * contentWidthPx.toFloat())
+        swipeOffset.animateTo(0f, tween(durationMillis = 150))
+        swipeSettling = false
     }
 
     fun share() {
@@ -706,9 +770,11 @@ private fun DetailContent(
                             onHorizontalDrag = { _, dragAmount ->
                                 if (swipeSettling || swipeStartInEdgeZone) return@detectHorizontalDragGestures
                                 swipeTotalDragX += dragAmount
-                                // 移动超过一小段才锁定方向，避免抖动让占位左右横跳
+                                // 移动超过一小段才锁定方向，避免抖动让方向来回翻转
                                 if (swipeSide == 0 && abs(swipeTotalDragX) > 24f) {
                                     swipeSide = if (swipeTotalDragX < 0) -1 else 1
+                                    // 方向一锁定就预取该方向的相邻篇：快速滑动也能直接出内容
+                                    onPrefetchNeighbor(swipeSide)
                                 }
                                 if (swipeSide != 0) {
                                     val neighbor = swipeNeighborFor(swipeSide)
@@ -727,18 +793,15 @@ private fun DetailContent(
                             onDragEnd = {
                                 if (!swipeSettling && !swipeStartInEdgeZone && swipeSide != 0) {
                                     val neighbor = swipeNeighborFor(swipeSide)
-                                    val sideSign = if (swipeSide < 0) -1f else 1f
                                     if (neighbor != null && abs(swipeOffset.value) >= swipeThresholdPx) {
-                                        // 达到阈值：当前页滑出、占位滑满 → 打开相邻篇
+                                        // 达到阈值：立即切篇——旧屏停在滑动位置（转场期间保持
+                                        // 不动），新页从相反侧滑入盖上来；内容已预取，直接显示
                                         swipeSettling = true
                                         hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        scope.launch {
-                                            swipeOffset.animateTo(
-                                                sideSign * contentWidthPx,
-                                                tween(durationMillis = 150),
-                                            )
-                                            onSwipeNavigateTo(neighbor)
-                                        }
+                                        onSwipeNavigateTo(
+                                            neighbor,
+                                            if (swipeSide < 0) 1 else -1,
+                                        )
                                     } else {
                                         // 未达阈值 / 无相邻篇：弹回原位
                                         swipeSettling = true

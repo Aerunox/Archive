@@ -114,8 +114,10 @@ fun AppNavHost(
                 // 进入二级页面：新页从右滑入，旧页向左退让（视差），形成明确的层级推进感
                 enterTransition = {
                     if (initialState.savedStateHandle.get<Boolean>(Routes.KEY_SWIPE_NAVIGATED) == true) {
-                        // 滑动切篇：旧屏已在本页内滑满占位，直接用新屏（加载态）盖上，无缝衔接
-                        EnterTransition.None
+                        // 滑动切篇：新页自身带进场方向并在内部完成滑入动画；
+                        // 转场用 initialAlpha=1 的淡入撑起 150ms 时长（无视觉变化），
+                        // 让旧屏在新页滑入期间保持存在，不会闪出空白底色
+                        fadeIn(tween(durationMillis = 150), initialAlpha = 1f)
                     } else {
                         slideInHorizontally(animationSpec = tween(300, easing = FastOutSlowInEasing)) { it } +
                             fadeIn(tween(240))
