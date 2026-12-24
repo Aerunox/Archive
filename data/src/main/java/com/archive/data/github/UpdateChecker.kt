@@ -19,12 +19,14 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 
 // 顶层 DataStore 单例（更新检查时间戳 / 忽略的版本）
@@ -120,15 +122,42 @@ class UpdateChecker @Inject constructor(
     @Volatile
     private var browserOpenedVersion: String? = null
 
-    init {
-        ioScope.launch {
-            runCatching {
-                val prefs = dataStore.data.first()
+    /** 保护 [ignoredVersion] / [browserOpenedVersion] / [_lastCheckAt] 的"加载 vs 写入"。 */
+    private val stateLock = Any()
+
+    /**
+     * 持久化状态（上次检查时间 / 忽略的版本 / 已自动跳转过的版本）的加载任务。
+     *
+     * 修复：以前在 `init` 里 fire-and-forget 地读 DataStore，而 `autoCheck` 等不等待它：
+     * 冷启动时可能读到 `_lastCheckAt == 0`（把"每天/每周/自定义"间隔当成从未检查，
+     * 每次启动都请求 GitHub）、`ignoredVersion == null`（忽略失效），加载晚到还会把
+     * 本次运行刚写入的新值覆盖回旧值。现在所有读写这些状态的方法都先 join 本任务。
+     */
+    private val initJob: Job = ioScope.launch { loadPersistedState() }
+
+    private suspend fun loadPersistedState() {
+        runCatching {
+            val prefs = dataStore.data.first()
+            // 所有写入方都会先 join(initJob) 再写，因此这里不会覆盖本次运行刚写入的值。
+            synchronized(stateLock) {
                 _lastCheckAt.value = prefs[KEY_LAST_CHECK_TIME] ?: 0L
                 ignoredVersion = prefs[KEY_IGNORED_VERSION]
                 browserOpenedVersion = prefs[KEY_BROWSER_OPENED_VERSION]
-            }.onFailure { Log.w(TAG, "load update prefs failed", it) }
-        }
+            }
+        }.onFailure { Log.w(TAG, "load update prefs failed", it) }
+    }
+
+    /** suspend 场景：等持久化状态加载完成（已完成时立即返回）。 */
+    private suspend fun awaitPersistedState() {
+        initJob.join()
+    }
+
+    /**
+     * 同步方法（会被 UI 线程直接调用）用：等持久化状态加载完成。
+     * DataStore 首读很快，且只在尚未加载完成时有实际等待；不会阻塞主线程做磁盘 I/O（I/O 在 ioScope 上）。
+     */
+    private fun awaitPersistedStateBlocking() {
+        runBlocking { initJob.join() }
     }
 
     /**
@@ -227,6 +256,9 @@ class UpdateChecker @Inject constructor(
      *   新版本正是用户点过「忽略此版本」的那个。否则返回检查结果（含 Error，由调用方决定要不要吭声）。
      */
     suspend fun autoCheck(currentVersion: String): UpdateResult? {
+        // 必须先等持久化状态加载完成：否则冷启动时 _lastCheckAt 仍是 0（间隔判断失效）、
+        // ignoredVersion 仍是 null（忽略版本失效）。
+        awaitPersistedState()
         if (!settingsManager.isAutoCheckUpdateEnabled()) return null
         if (shouldSkipCheck()) return null
         val result = check(currentVersion)
@@ -275,7 +307,9 @@ class UpdateChecker @Inject constructor(
      * 记住「忽略此版本」：之后**自动**检查不再为它弹窗（手动检查不受限，仍会提示）。
      */
     fun ignoreVersion(versionTag: String) {
-        ignoredVersion = versionTag
+        // 同步方法：先等加载完成，避免"加载晚到把刚写入的 ignoredVersion 覆盖回旧值"。
+        awaitPersistedStateBlocking()
+        synchronized(stateLock) { ignoredVersion = versionTag }
         ioScope.launch {
             runCatching { dataStore.edit { it[KEY_IGNORED_VERSION] = versionTag } }
                 .onFailure { Log.w(TAG, "persist ignored version failed", it) }
@@ -290,8 +324,13 @@ class UpdateChecker @Inject constructor(
      * 返回 true 时**立即**记账（内存先记、磁盘异步写），重入调用直接返回 false。
      */
     fun claimBrowserOpen(versionTag: String): Boolean {
-        if (browserOpenedVersion == versionTag) return false
-        browserOpenedVersion = versionTag
+        // 冷启动时 browserOpenedVersion 尚未从磁盘恢复会导致同版本重复自动跳浏览器；
+        // 先等加载完成，再用锁保证"检查 + 记账"原子（重入/并发只会有一次返回 true）。
+        awaitPersistedStateBlocking()
+        synchronized(stateLock) {
+            if (browserOpenedVersion == versionTag) return false
+            browserOpenedVersion = versionTag
+        }
         ioScope.launch {
             runCatching { dataStore.edit { it[KEY_BROWSER_OPENED_VERSION] = versionTag } }
                 .onFailure { Log.w(TAG, "persist browser opened version failed", it) }

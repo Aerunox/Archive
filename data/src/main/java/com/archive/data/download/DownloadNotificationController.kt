@@ -128,20 +128,28 @@ class DownloadNotificationController @Inject constructor(
         lastNotifiedAt.remove(record.id)
         val wasActive = notifId != null
         val count = if (wasActive) activeCount.decrementAndGet() else activeCount.get()
+        val terminalNotifId = notifIdFor(record.id)
 
         // 设置页"下载完成通知"开关：关闭后完成不再弹通知，仅撤除该任务的进行中通知。
         // 失败/暂停通知不受此项控制（属错误与操作信号，与"完成提醒"语义不同）。
         val completionMuted = record.status == DownloadStatus.COMPLETED &&
             !settingsManager.isDownloadCompleteNotificationEnabled()
 
-        if (notificationsEnabled() && !completionMuted) {
+        if (record.status == DownloadStatus.CANCELLED || record.status == DownloadStatus.PENDING) {
+            // 暂停通知在 taskEnded(PAUSED) 时被发出，但当时已从 notificationIds 移除该记录；
+            // 用户之后取消/删除记录不能依赖 notificationIds 是否仍有 entry，必须按确定的
+            // 通知 ID 撤销。通知权限关闭时 cancel 也是无害的。
+            runCatching { NotificationManagerCompat.from(context).cancel(terminalNotifId) }
+        } else if (completionMuted) {
+            runCatching { NotificationManagerCompat.from(context).cancel(terminalNotifId) }
+        } else if (notificationsEnabled()) {
             ensureChannel()
             when (record.status) {
                 DownloadStatus.COMPLETED ->
-                    notify(notifIdFor(record.id), buildFinalNotification(record, R.string.notif_completed_detail))
+                    notify(terminalNotifId, buildFinalNotification(record, R.string.notif_completed_detail))
                 DownloadStatus.FAILED ->
                     notify(
-                        notifIdFor(record.id),
+                        terminalNotifId,
                         buildFinalNotification(
                             record,
                             R.string.download_notification_failed,
@@ -149,16 +157,9 @@ class DownloadNotificationController @Inject constructor(
                         )
                     )
                 DownloadStatus.PAUSED ->
-                    notify(notifIdFor(record.id), buildPausedNotification(record))
-                // CANCELLED / PENDING：撤除通知
-                else -> {
-                    if (notifId != null) {
-                        runCatching { NotificationManagerCompat.from(context).cancel(notifId) }
-                    }
-                }
+                    notify(terminalNotifId, buildPausedNotification(record))
+                else -> Unit
             }
-        } else if (completionMuted && notifId != null) {
-            runCatching { NotificationManagerCompat.from(context).cancel(notifId) }
         }
 
         if (count <= 0) stopForegroundService()

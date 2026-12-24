@@ -338,10 +338,10 @@ fun AiOverviewCard(viewModel: TranslationSettingsViewModel) {
             Spacer(Modifier.weight(1f))
             StatusPill(
                 text = androidx.compose.ui.res.stringResource(
-                    if (settings.configured) com.archive.app.R.string.status_configured
+                    if (settings.fullyConfigured) com.archive.app.R.string.status_configured
                     else com.archive.app.R.string.status_pending,
                 ),
-                highlight = settings.configured,
+                highlight = settings.fullyConfigured,
             )
         }
         AppText(

@@ -72,11 +72,15 @@ data class AiHttpRequest(
     val headers: Map<String, String>,
 )
 
-/** 解析出的回复：正文、推理内容长度、检索信号。 */
+/** 解析出的回复：正文、推理内容长度、检索信号、是否因输出上限被截断。 */
 data class AiReply(
     val text: String?,
     val reasoningChars: Int = 0,
     val searchSignal: Boolean = false,
+    /** 端点返回的结束原因（如 stop / length / max_tokens / MAX_TOKENS）。 */
+    val finishReason: String? = null,
+    /** 因达到 max_tokens / 输出上限而提前结束；调用方不应把半截内容当完整结果。 */
+    val truncated: Boolean = false,
 )
 
 /**
@@ -92,28 +96,50 @@ fun ApiType.buildRequest(
     history: List<AiMessage>,
     prompt: String,
     imageDataUrl: String? = null,
-): AiHttpRequest = AiHttpRequest(
-    url = settings.url.replace("{model}", model),
-    body = when (this) {
-        ApiType.CHAT_COMPLETION -> chatBody(settings, model, system, history, prompt, imageDataUrl)
-        ApiType.RESPONSES -> responsesBody(settings, model, system, history, prompt, imageDataUrl)
-        ApiType.ANTHROPIC -> anthropicBody(settings, model, system, history, prompt, imageDataUrl)
-        ApiType.GEMINI -> geminiBody(settings, model, system, history, prompt, imageDataUrl)
-    }.toString(),
-    headers = headersFor(settings),
-)
+): AiHttpRequest {
+    // max_tokens 与思考预算在这里统一收敛，四种协议拿到的都是合法组合（max_tokens > budget）。
+    val reasoning = settings.resolveReasoningBudget()
+    val effective = settings.copy(maxTokens = reasoning.maxTokens)
+    return AiHttpRequest(
+        url = effective.url.replace("{model}", encodeModelForUrl(model)),
+        body = when (this) {
+            ApiType.CHAT_COMPLETION ->
+                chatBody(effective, model, system, history, prompt, imageDataUrl, reasoning.budgetTokens)
+            ApiType.RESPONSES ->
+                responsesBody(effective, model, system, history, prompt, imageDataUrl)
+            ApiType.ANTHROPIC ->
+                anthropicBody(effective, model, system, history, prompt, imageDataUrl, reasoning.budgetTokens)
+            ApiType.GEMINI ->
+                geminiBody(effective, model, system, history, prompt, imageDataUrl, reasoning.budgetTokens)
+        }.toString(),
+        headers = headersFor(effective),
+    )
+}
+
+/**
+ * 模型名写进 URL 时做编码，避免含空格或特殊字符时拼出非法地址；
+ * `/` 保留为路径分隔符（OpenRouter 之类的 `openai/gpt-4o` 模型名）。
+ */
+private fun encodeModelForUrl(model: String): String =
+    java.net.URLEncoder.encode(model, "UTF-8")
+        .replace("+", "%20")
+        .replace("%2F", "/")
+        .replace("%2f", "/")
 
 /** 从响应体里解出正文 / 推理内容长度 / 检索信号。 */
 fun ApiType.parseReply(root: JsonObject): AiReply = when (this) {
     ApiType.CHAT_COMPLETION -> {
-        val message = root["choices"]?.jsonArray?.firstOrNull()?.jsonObject
-            ?.get("message")?.jsonObject
+        val choice = root["choices"]?.jsonArray?.firstOrNull()?.jsonObject
+        val message = choice?.get("message")?.jsonObject
+        val finish = choice?.textOrNull("finish_reason")
         AiReply(
             text = message?.textOrNull("content"),
             reasoningChars = message?.textOrNull("reasoning_content")?.length ?: 0,
             searchSignal = message?.get("search_info") != null ||
                 root["search_info"] != null ||
                 message?.get("tool_calls") != null,
+            finishReason = finish,
+            truncated = isLengthFinish(finish),
         )
     }
 
@@ -125,6 +151,9 @@ fun ApiType.parseReply(root: JsonObject): AiReply = when (this) {
             .mapNotNull { it.jsonObject["text"]?.jsonPrimitive?.contentOrNull }
             .joinToString("\n")
             .trim()
+        val status = root.textOrNull("status")
+        val incompleteReason = (root["incomplete_details"] as? JsonObject)?.textOrNull("reason")
+        val finish = incompleteReason ?: status
         AiReply(
             text = text.takeIf { it.isNotEmpty() },
             // reasoning 项里是 summary 数组，不是 text
@@ -136,6 +165,9 @@ fun ApiType.parseReply(root: JsonObject): AiReply = when (this) {
                 },
             searchSignal = output.any { (it.jsonObject.typeOrNull() ?: "").contains("search") } ||
                 root["search_info"] != null,
+            finishReason = finish,
+            truncated = status == "incomplete" &&
+                (incompleteReason == null || incompleteReason.contains("token", ignoreCase = true)),
         )
     }
 
@@ -146,6 +178,7 @@ fun ApiType.parseReply(root: JsonObject): AiReply = when (this) {
             .mapNotNull { it["text"]?.jsonPrimitive?.contentOrNull }
             .joinToString("\n")
             .trim()
+        val stopReason = root.textOrNull("stop_reason")
         AiReply(
             text = text.takeIf { it.isNotEmpty() },
             reasoningChars = blocks
@@ -153,6 +186,8 @@ fun ApiType.parseReply(root: JsonObject): AiReply = when (this) {
                 .sumOf { it["thinking"]?.jsonPrimitive?.contentOrNull?.length ?: 0 },
             searchSignal = blocks.any { (it.typeOrNull() ?: "").contains("web_search") } ||
                 root["usage"]?.jsonObject?.get("server_tool_use") != null,
+            finishReason = stopReason,
+            truncated = isLengthFinish(stopReason),
         )
     }
 
@@ -165,6 +200,7 @@ fun ApiType.parseReply(root: JsonObject): AiReply = when (this) {
             .mapNotNull { it.jsonObject["text"]?.jsonPrimitive?.contentOrNull }
             .joinToString("")
             .trim()
+        val finish = candidate?.textOrNull("finishReason")
         AiReply(
             text = text.takeIf { it.isNotEmpty() },
             // Gemini 把思考内容放在 parts 里、以 thought=true 标记
@@ -172,8 +208,16 @@ fun ApiType.parseReply(root: JsonObject): AiReply = when (this) {
                 .filter { it.jsonObject.thoughtFlag() }
                 .sumOf { it.jsonObject["text"]?.jsonPrimitive?.contentOrNull?.length ?: 0 },
             searchSignal = candidate?.get("groundingMetadata") != null,
+            finishReason = finish,
+            truncated = isLengthFinish(finish),
         )
     }
+}
+
+/** 各协议里表示「达到输出上限」的结束原因（OpenAI length / Anthropic max_tokens / Gemini MAX_TOKENS 等）。 */
+private fun isLengthFinish(reason: String?): Boolean = when (reason?.lowercase()) {
+    "length", "max_tokens", "max_output_tokens", "max_tokens_reached" -> true
+    else -> false
 }
 
 // ── 请求体 ──
@@ -185,6 +229,7 @@ private fun chatBody(
     history: List<AiMessage>,
     prompt: String,
     image: String?,
+    budgetTokens: Int,
 ): JsonObject {
     val base = buildJsonObject {
         put("model", model)
@@ -227,7 +272,7 @@ private fun chatBody(
         }
     }
     // 深度思考 / 思考等级 / 联网搜索（通义、智谱这些兼容端点的字段）
-    return JsonObject(base + settings.advancedParams())
+    return JsonObject(base + settings.advancedParams(budgetTokens))
 }
 
 private fun responsesBody(
@@ -292,6 +337,7 @@ private fun anthropicBody(
     history: List<AiMessage>,
     prompt: String,
     image: String?,
+    budgetTokens: Int,
 ): JsonObject = buildJsonObject {
     put("model", model)
     put("max_tokens", settings.maxTokens)
@@ -335,7 +381,7 @@ private fun anthropicBody(
         // Anthropic 的思考开关与预算
         putJsonObject("thinking") {
             put("type", "enabled")
-            put("budget_tokens", budgetOf(settings.thinkingLevel))
+            put("budget_tokens", budgetTokens)
         }
     }
     if (settings.webSearch) {
@@ -357,6 +403,7 @@ private fun geminiBody(
     history: List<AiMessage>,
     prompt: String,
     image: String?,
+    budgetTokens: Int,
 ): JsonObject = buildJsonObject {
     putJsonObject("systemInstruction") {
         putJsonArray("parts") { addJsonObject { put("text", system) } }
@@ -388,7 +435,7 @@ private fun geminiBody(
         put("topP", settings.topP)
         put("maxOutputTokens", settings.maxTokens)
         if (settings.deepThinking) {
-            putJsonObject("thinkingConfig") { put("thinkingBudget", budgetOf(settings.thinkingLevel)) }
+            putJsonObject("thinkingConfig") { put("thinkingBudget", budgetTokens) }
         }
     }
     if (settings.webSearch) {

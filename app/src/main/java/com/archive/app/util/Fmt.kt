@@ -3,6 +3,7 @@ package com.archive.app.util
 import java.time.Duration
 import java.time.LocalDateTime
 import java.time.OffsetDateTime
+import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
 /** Formatting helpers. java.time is available on minSdk 24 via core desugaring. */
@@ -32,21 +33,35 @@ object Fmt {
         }
     }
 
-    /** ISO strings from the API carry no timezone ("2026-10-06T07:00:00"). */
+    /**
+     * 相对时间。API 的 ISO 字符串可能不带时区（"2026-10-06T07:00:00"，视为本地时间）；
+     * 带 `Z` / 偏移的绝对时间（GitHub 发布时间、epochMillis→Instant 字符串）换算到设备时区后再比较。
+     */
     fun relativeIso(iso: String?): String {
         if (iso.isNullOrBlank()) return "未知"
-        val time = runCatching { OffsetDateTime.parse(iso).toLocalDateTime() }
-            .getOrElse { runCatching { LocalDateTime.parse(iso) }.getOrNull() }
-            ?: return iso.take(10)
+        val time = isoToLocalDateTime(iso) ?: return iso.take(10)
         return relative(LocalDateTime.now(), time)
     }
 
     fun isoDate(iso: String?): String {
         if (iso.isNullOrBlank()) return "未知"
-        val time = runCatching { OffsetDateTime.parse(iso).toLocalDateTime() }
-            .getOrElse { runCatching { LocalDateTime.parse(iso) }.getOrNull() }
-            ?: return iso.take(10)
+        val time = isoToLocalDateTime(iso) ?: return iso.take(10)
         return time.format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
+    }
+
+    /**
+     * ISO 时间 → 设备本地时间。
+     *
+     * 带 `Z` / `±hh:mm` 的绝对时间必须换算到设备时区（`atZoneSameInstant`），
+     * 不能直接 `toLocalDateTime()` 丢掉偏移——否则 UTC+8 下会差 8 小时
+     * （刚发现的通知显示成「8 小时前」，UTC-5 下甚至出现「即将」）。
+     * 不带时区的字符串沿用 API 约定，视为本地时间。
+     */
+    private fun isoToLocalDateTime(iso: String): LocalDateTime? {
+        runCatching { OffsetDateTime.parse(iso) }.getOrNull()?.let { offset ->
+            return offset.atZoneSameInstant(ZoneId.systemDefault()).toLocalDateTime()
+        }
+        return runCatching { LocalDateTime.parse(iso) }.getOrNull()
     }
 
     fun bytes(bytes: Long): String = when {

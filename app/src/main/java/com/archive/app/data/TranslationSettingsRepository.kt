@@ -77,13 +77,33 @@ data class TranslationSettings(
     val presencePenalty: Float = 0f,
 ) {
     /**
-     * 是否已配置到「能干活」的程度：
-     * - 管理了档案：任一档案有地址且有模型；
-     * - 没管理档案：旧的单套配置有地址与模型。
+     * 指定用途是否已配置到「能干活」的程度。
+     *
+     * 必须按**实际会生效的配置**判断：管理了档案时看该用途指派档案（[forPurpose] 的解析结果），
+     * 不能拿「任意一个档案配好了」来代表所有用途都可用；没管理档案时沿用旧的单套配置。
+     * 识图用途允许 `visionModel` 留空退回文字模型 `model`。
      */
+    fun isConfiguredFor(purpose: AiPurpose): Boolean {
+        val target = forPurpose(purpose)
+        val modelForPurpose = if (purpose == AiPurpose.VISION) {
+            target.visionModel.ifBlank { target.model }
+        } else {
+            target.model
+        }
+        return target.url.isNotBlank() && modelForPurpose.isNotBlank()
+    }
+
+    /** 翻译用途是否可用（翻译入口与设置页共用的判断）。 */
     val configured: Boolean
-        get() = profiles.any { it.url.isNotBlank() && it.model.isNotBlank() } ||
-            (url.isNotBlank() && model.isNotBlank())
+        get() = isConfiguredFor(AiPurpose.TRANSLATION)
+
+    /** 识图用途（AI 摘要 / 图片问答 / 识图测试）是否可用。 */
+    val visionConfigured: Boolean
+        get() = isConfiguredFor(AiPurpose.VISION)
+
+    /** 两个用途都已配置好；概览状态用，避免只配好一个也显示「已配置」。 */
+    val fullyConfigured: Boolean
+        get() = configured && visionConfigured
 
     companion object {
         const val DEFAULT_PROMPT =

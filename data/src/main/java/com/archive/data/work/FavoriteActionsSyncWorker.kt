@@ -17,8 +17,8 @@ import dagger.assisted.AssistedInject
  *
  * 网络恢复后按入队时间序逐条补写离线期间的收藏写操作：
  * - 成功 → 从队列移除；
- * - 4xx（服务端明确拒绝，如对象已不存在）→ 放弃该条并移除，避免队列永久堵塞；
- * - 其它失败（5xx / 网络抖动）→ 保留队列并整体退避重试；
+ * - 明确永久拒绝（400/404/410/422，如对象已不存在）→ 放弃该条并移除，避免队列永久堵塞；
+ * - 其它失败（5xx / 网络抖动 / 408 / 425 / 429 / 403 / 认证失败）→ 保留队列并整体退避重试；
  * - 连续重试超过 [MAX_RUN_ATTEMPTS] 次仍失败 → 本轮放弃（队列保留），
  *   下次任一收藏写入或应用启动会重新调度。
  */
@@ -64,8 +64,9 @@ class FavoriteActionsSyncWorker @AssistedInject constructor(
             }
             when {
                 result.isSuccess -> queueRepository.remove(action.objectKey)
-                // 服务端明确拒绝（4xx）：该条永远补写不成功，放弃并移除
-                (result.exceptionOrNull() as? AppError.Server)?.code in 400..499 -> {
+                // 仅明确永久拒绝才丢弃；429 限流、408/425 超时、403 过盾/权限波动
+                // 以及认证/5xx 都保留，等下次调度重试，避免一次限流就永久丢用户动作。
+                isPermanentRejection(result.exceptionOrNull()) -> {
                     Log.w(TAG, "permanent failure for ${action.objectKey}, drop")
                     queueRepository.remove(action.objectKey)
                 }
@@ -89,6 +90,14 @@ class FavoriteActionsSyncWorker @AssistedInject constructor(
 
     companion object {
         private const val TAG = "FavoriteActionsSync"
+
+        /** 服务端明确表示该动作永远不会成功的状态码；其余 4xx（特别是 403/408/425/429）保留重试。 */
+        private val PERMANENT_REJECTION_CODES = setOf(400, 404, 410, 422)
+
+        private fun isPermanentRejection(error: Throwable?): Boolean {
+            val code = (error as? AppError.Server)?.code ?: return false
+            return code in PERMANENT_REJECTION_CODES
+        }
 
         /** 单次调度的最大重试次数；超过后放弃本轮（队列保留，等待下次调度）。 */
         private const val MAX_RUN_ATTEMPTS = 10

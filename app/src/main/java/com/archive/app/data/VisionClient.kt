@@ -2,6 +2,7 @@ package com.archive.app.data
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.util.LruCache
 import com.archive.core.api.ApiClient
 import java.io.ByteArrayOutputStream
 import javax.inject.Inject
@@ -25,11 +26,16 @@ data class AiTurn(val question: String, val answer: String)
 @Singleton
 class VisionClient @Inject constructor() {
 
-    @Volatile
-    private var cachedUrl: String? = null
-
-    @Volatile
-    private var cachedDataUrl: String? = null
+    /**
+     * 最近用过的图片 data URL（LRU 有界缓存，按字符串长度估算占用）。
+     *
+     * 之前只存「最后一张」：并发看两张图会互相覆盖缓存，而且单例会一直持有最后一张
+     * base64 大图直到进程结束。改成有容量上限的 LruCache，既保留多轮问答命中缓存的收益，
+     * 也避免内存长期不释放。
+     */
+    private val imageCache = object : LruCache<String, String>(MAX_CACHED_CHARS) {
+        override fun sizeOf(key: String, value: String): Int = value.length
+    }
 
     /** 概括图片内容，用于「AI 摘要」。 */
     suspend fun summarize(url: String, settings: TranslationSettings): Result<String> =
@@ -86,8 +92,9 @@ class VisionClient @Inject constructor() {
                 system = VISION_TEST_SYSTEM,
                 prompt = "读出图中的字母与数字，只输出它们。",
                 imageDataUrl = bitmapDataUrl(testBitmap(code)),
-                // 开了深度思考时要留出思考预算，否则读出的数字会被截断
-                maxTokensCap = if (settings.deepThinking) 512 else 64,
+                // 开了深度思考时要留出思考预算，否则读出的数字会被截断；
+                // 深度思考下给到合法下限，非深度思考给足完整读出字母数字的空间。
+                maxTokensCap = if (settings.deepThinking) MIN_THINKING_BUDGET + MIN_OUTPUT_TOKENS else 128,
             ).text ?: error("响应里没有可用的内容")
             VisionTestResult(readback = readback, expected = code, matched = readback.contains(code))
         }
@@ -109,12 +116,11 @@ class VisionClient @Inject constructor() {
      * 稳定抛 `NetworkOnMainThreadException` —— 就是 AI 摘要 / 图片问答双双失败的那个原因。
      */
     private suspend fun dataUrl(url: String): String {
-        cachedUrl?.let { if (it == url) return cachedDataUrl ?: error("图片编码失败") }
+        imageCache.get(url)?.let { return it }
 
         val dataUrl = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             val bytes = ApiClient.sharedOkHttpClient
-                .newCall(Request.Builder().url(url).build())
-                .execute()
+                .await(Request.Builder().url(url).build())
                 .use { response ->
                     if (!response.isSuccessful) error("图片下载失败（HTTP ${response.code}）")
                     response.body.bytes()
@@ -122,8 +128,7 @@ class VisionClient @Inject constructor() {
             encodeDataUrl(toJpeg(bytes) ?: error("图片解码失败，换个格式再试"))
         }
 
-        cachedUrl = url
-        cachedDataUrl = dataUrl
+        imageCache.put(url, dataUrl)
         return dataUrl
     }
 
@@ -190,6 +195,9 @@ class VisionClient @Inject constructor() {
         /** 上传用的长边上限：1024 足够描述画面与问答，体积通常在几百 KB 内。 */
         const val MAX_SIDE = 1024
         const val JPEG_QUALITY = 85
+
+        /** 已编码图片缓存上限（按字符数粗估）：约可放 3~4 张缩放后的 JPEG data URL。 */
+        const val MAX_CACHED_CHARS = 2_000_000
 
         /** 识图测试图上的文字（模型读回的内容里应当包含它）。 */
         const val NAME_ON_TEST_IMAGE = "ARCHIVE"

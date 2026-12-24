@@ -20,7 +20,7 @@ import okhttp3.Request
  * - 取图走 [ApiClient.sharedOkHttpClient]：`file.pawchive.pw` 这类子域只认应用专属 UA，
  *   换默认 HTTP 栈会 403；
  * - 模型第一次用到时才从 assets 加载（约 16MB，ONNX Runtime 建会话还要一点时间），之后复用；
- * - 解码与推理都在后台线程，不占主线程。
+ * - 读模型/建会话、解码与推理都在后台线程，不占主线程（包括首次加载与释放后的重建）。
  */
 @Singleton
 class OcrService @Inject constructor(
@@ -52,7 +52,10 @@ class OcrService @Inject constructor(
         inFlight.incrementAndGet()
         val observedGen = releaseGen.get()
         try {
-            val ocr = ensureEngine()
+            // 首次使用 / 释放后的重建要读约 16MB assets 并创建两个 ONNX 会话（数百毫秒起），
+            // 必须在后台线程完成——调用方（Compose 的 rememberCoroutineScope）在主线程，
+            // 之前直接在调用方线程 ensureEngine() 会把界面卡住甚至 ANR。
+            val ocr = withContext(Dispatchers.IO) { ensureEngine() }
             return withContext(Dispatchers.Default) { ocr.recognize(image) }
         } finally {
             if (inFlight.decrementAndGet() == 0 && releasePending) releaseEngine()
@@ -83,6 +86,7 @@ class OcrService @Inject constructor(
         runCatching { old.close() }
     }
 
+    /** 只允许在后台线程调用（读 assets + 建 ORT 会话都是阻塞操作）。 */
     private suspend fun ensureEngine(): OcrEngine {
         engine?.let { return it }
         return lock.withLock {

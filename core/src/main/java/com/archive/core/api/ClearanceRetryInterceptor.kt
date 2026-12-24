@@ -1,33 +1,28 @@
 package com.archive.core.api
 
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Protocol
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
-import java.util.concurrent.Executors
-import java.util.concurrent.Future
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.TimeoutException
 
 /**
  * Cloudflare 403 兜底拦截器（ARCH-009 / BACKEND-001）。
  *
- * 遇到 403 时使用专用线程池阻塞等待过盾并重试一次，避免占用 OkHttp 网络线程池。
- * - 403 → 在单线程 executor 上强制刷新 cf_clearance（过盾 5-15s，最坏 30s 超时）
+ * 遇到 403 时阻塞等待过盾并重试一次。
+ * - 403 → 强制刷新 cf_clearance（过盾 5-15s，最坏 30s 超时）
  * - 过盾成功 → 重建请求重试一次（重试会重新经过 ClearanceInterceptor 注入新凭据）
  * - 过盾失败/超时 → 返回 403 占位响应（不抛异常，上层按加载失败处理）
  *
- * 使用单线程 executor 串行化过盾请求，配合 CloudflareManager 的单飞机制，
- * 并发 403 时复用同一过盾任务，避免多 WebView 竞争。
+ * 直接在 OkHttp 拦截线程上 `runBlocking { ensureClearance(forceRefresh = true) }`：
+ * 并发 403 会同时进入 [CloudflareManager] 的 `inFlight` 单飞，全部 await 同一次 WebView
+ * 挑战、共享同一结果（只起一个 WebView）。**不要**再把这次等待放进单线程 executor：
+ * 那样后来的 403 要等前一次挑战完成才进入 ensureClearance，此时 inFlight 已清空，
+ * 每个并发 403 都会各自再起一次 WebView 过盾（串行重复挑战，首屏被拖住数十秒）。
  */
 object ClearanceRetryInterceptor {
-
-    // 专用单线程 executor：仅用于 Cloudflare 过盾阻塞等待，隔离 OkHttp 线程池
-    private val cfExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "Pawchive-CF-Clearance").apply { isDaemon = true }
-    }
 
     // 过盾最大等待时间（略大于挑战超时，避免竞态）
     private const val CLEARANCE_WAIT_TIMEOUT_MS = ApiConstants.CHALLENGE_TIMEOUT_MS + 5_000L
@@ -43,21 +38,18 @@ object ClearanceRetryInterceptor {
         // 先关闭原始 403 响应释放连接，再尝试强制刷新过盾
         response.close()
 
-        // 在专用 executor 上阻塞等待过盾，不占用 OkHttp dispatcher 线程。
-        // runBlocking 运行在独立单线程 executor 上（非 OkHttp 网络线程），
-        // 与 CloudflareManager 的单飞机制配合，并发 403 复用同一过盾任务。
-        val future: Future<Boolean> = cfExecutor.submit<Boolean> {
-            runBlocking {
-                CloudflareManager.ensureClearance(forceRefresh = true)
-            }
-        }
-
+        // 直接在当前拦截线程阻塞等待：CloudflareManager 以 inFlight 单飞共享同一次挑战，
+        // 并发 403 都会 await 同一个 CompletableDeferred（见类注释：不能用串行 executor，
+        // 否则"等待"被串行化后 inFlight 已清空，每个 403 都会重复起 WebView）。
+        // 超时仍用 CLEARANCE_WAIT_TIMEOUT_MS 兜底（ensureClearance 内部另有 30s 挑战超时）。
         val success = try {
-            future.get(CLEARANCE_WAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-        } catch (e: TimeoutException) {
-            future.cancel(true)
-            false
+            runBlocking {
+                withTimeoutOrNull(CLEARANCE_WAIT_TIMEOUT_MS) {
+                    CloudflareManager.ensureClearance(forceRefresh = true)
+                } ?: false
+            }
         } catch (e: Exception) {
+            // 过盾异常/超时一律按失败处理（返回 403 占位响应），不向上抛。
             false
         }
 

@@ -86,16 +86,16 @@ class HttpDownloadManager @Inject constructor(
         private const val COPY_BUFFER_SIZE = 64 * 1024
     }
 
-    /** 正在执行的请求（url -> Call），用于外部取消。 */
+    /** 正在执行的请求（临时文件 key -> Call），用于外部取消。key 默认是 url，DownloadCenter 传 record.id。 */
     private val runningCalls = ConcurrentHashMap<String, okhttp3.Call>()
 
     /**
-     * 已暂停（临时文件保留待续传）的 URL 集合。
+     * 已暂停（临时文件保留待续传）的临时文件 key 集合。
      * 语义：标志在 pause() 时写入、在下一次 downloadToFile() 开始时消费——
      * 消费后以临时文件长度作为 HTTP Range 续传起点。
      * cancel() 会移除标志并删除临时文件（取消 = 放弃续传）。
      */
-    private val pausedUrls: MutableSet<String> =
+    private val pausedKeys: MutableSet<String> =
         java.util.Collections.newSetFromMap(ConcurrentHashMap())
 
     /**
@@ -130,8 +130,8 @@ class HttpDownloadManager @Inject constructor(
     }
 
     /** 稳定且无碰撞的临时文件名（SHA-256 截断，此前用 url.hashCode() 会撞名）。 */
-    private fun tempFileName(url: String): String {
-        val digest = MessageDigest.getInstance("SHA-256").digest(url.toByteArray())
+    private fun tempFileName(tempKey: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(tempKey.toByteArray())
         return "dl_" + digest.joinToString("") { "%02x".format(it) }.take(32) + ".tmp"
     }
 
@@ -144,12 +144,16 @@ class HttpDownloadManager @Inject constructor(
      * - 独立协程消费 Channel，串行回调 onProgress
      * - download() 在返回前 await 最后一个进度处理完毕
      *   → 调用方继续执行时，所有进度 UPDATE 已落盘，不会再覆盖后续的 COMPLETED
+     *
+     * @param tempKey 临时文件/在飞请求/暂停标志的隔离 key。默认沿用 url 兼容旧调用；
+     *   DownloadCenter 传 record.id，避免同 URL 的不同下载记录共用同一个临时文件。
      */
     suspend fun download(
         url: String,
         outputStream: java.io.OutputStream,
         resumeOffset: Long = 0L,
         expectedTotal: Long = 0L,
+        tempKey: String = url,
         onProgress: (currentBytes: Long, totalBytes: Long) -> Unit = { _, _ -> }
     ): Long {
         // Channel.CONFLATED：只保留最新进度，读循环密集回调时不会堆队列阻塞
@@ -168,7 +172,8 @@ class HttpDownloadManager @Inject constructor(
             val file = downloadToFile(
                 url,
                 persistedResumeOffset = resumeOffset,
-                persistedExpectedTotal = expectedTotal
+                persistedExpectedTotal = expectedTotal,
+                tempKey = tempKey
             ) { current, total ->
                 progressChannel.trySend(current to total)
             }
@@ -213,54 +218,89 @@ class HttpDownloadManager @Inject constructor(
      * 已写入的字节仍留在流里，重试会从头再写一遍并追加，最终产出体积翻倍、内容损坏的
      * 文件。先落到临时文件、成功后一次性写出，重试只影响临时文件。
      *
+     * @param tempKey 临时文件/在飞请求/暂停标志的隔离 key；DownloadCenter 传 record.id。
      * @return 下载完成的临时文件；调用方负责在使用后删除。
      */
     suspend fun downloadToFile(
         url: String,
         persistedResumeOffset: Long = 0L,
         persistedExpectedTotal: Long = 0L,
+        tempKey: String = url,
         onProgress: (currentBytes: Long, totalBytes: Long) -> Unit = { _, _ -> }
     ): File {
-        var lastError: Exception? = null
         // 续传起点（FEAT-RESUME-RESTART）：
-        // - 本次会话内暂停 → pausedUrls 标志还在，用磁盘临时文件实际长度（最新鲜）；
+        // - 本次会话内暂停 → pausedKeys 标志还在，用磁盘临时文件实际长度（最新鲜）；
         // - 跨应用重启恢复 → 内存标志已丢，退回调用方传入的 Room 持久化断点
         //   （doDownloadToFile 会先校验临时文件长度与服务端总长，不一致自动从头下载）。
-        var resumeOffset = if (pausedUrls.remove(url)) currentTempSize(url) else persistedResumeOffset
-        if (resumeOffset <= 0L) deleteTempFile(url)
+        var resumeOffset = if (pausedKeys.remove(tempKey)) currentTempSize(tempKey) else persistedResumeOffset
+        var expectedTotal = persistedExpectedTotal
+
+        // 临时文件在“下载完成、尚未复制到目标输出流”阶段被暂停/取消或进程被杀时，
+        // 文件其实已经完整：长度等于记录里的总长就直接复用，不再对 EOF 位置发 Range
+        // （那会得到 416，也会在无 Range 的临时直链上多打一次无意义请求）。
+        val reusable = File(tempDir(), tempFileName(tempKey))
+        if (expectedTotal > 0L && reusable.exists() && reusable.length() == expectedTotal) {
+            Log.i(TAG, "Reuse complete temp file key=$tempKey bytes=$expectedTotal")
+            onProgress(expectedTotal, expectedTotal)
+            return reusable
+        }
+        if (resumeOffset <= 0L) deleteTempFile(tempKey)
 
         // 自动重试次数可在设置页调整（1–3；1 = 不自动重试）
         val maxRetry = settingsManager.getDownloadMaxRetry()
-        for (attempt in 1..maxRetry) {
-            // 每次尝试前取消可能残留的旧请求
-            runningCalls.remove(url)?.cancel()
+        var retryAttempts = 0
+        var didRangeFallback = false
 
-            if (attempt > 1) {
-                Log.w(TAG, "Retry attempt $attempt for $url (last error: ${lastError?.message})")
+        while (true) {
+            // 每次尝试前取消可能残留的旧请求
+            runningCalls.remove(tempKey)?.cancel()
+
+            try {
+                return doDownloadToFile(url, resumeOffset, expectedTotal, tempKey, onProgress)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: HttpDownloadException) {
+                // 416：Range 起点无效（典型：服务器不支持 Range，或临时文件已到 EOF）。
+                // 删除不可用临时文件、清零检查点，至少等待最小请求间隔后立即从头下载；
+                // 这次 Range 回退不消耗 maxRetry（maxRetry=1 也必须能重新从头下）。
+                if (e.code == 416 && resumeOffset > 0L && !didRangeFallback) {
+                    Log.w(TAG, "Range not satisfiable key=$tempKey, restarting from zero", e)
+                    didRangeFallback = true
+                    deleteTempFile(tempKey)
+                    resumeOffset = 0L
+                    expectedTotal = 0L
+                    retryAttempts = 0
+                    delay(MIN_RETRY_INTERVAL_MS)
+                    continue
+                }
+                if (!isRetryable(e)) throw e
+                retryAttempts++
+                if (retryAttempts >= maxRetry) throw e
+                Log.w(TAG, "Retry attempt ${retryAttempts + 1} for $url (last error: ${e.message})")
                 // 同一文件两次请求至少间隔 1 秒（文件服务器运维方要求），
                 // 并随重试次数线性退避，避免瞬时密集重试。
-                delay(MIN_RETRY_INTERVAL_MS * attempt)
+                delay(MIN_RETRY_INTERVAL_MS * (retryAttempts + 1))
                 // 失败重试一律从头开始：失败路径已删除临时文件，
                 // 且无 ETag 校验的续传对"服务端文件已变更"场景不安全
                 resumeOffset = 0L
-            }
-
-            try {
-                return doDownloadToFile(url, resumeOffset, persistedExpectedTotal, onProgress)
-            } catch (e: CancellationException) {
-                throw e
+                expectedTotal = 0L
             } catch (e: Exception) {
-                lastError = e
                 if (!isRetryable(e)) throw e
-                // 可恢复错误（网络 IO / 5xx / 响应截断），继续循环重试
+                retryAttempts++
+                if (retryAttempts >= maxRetry) throw e
+                Log.w(TAG, "Retry attempt ${retryAttempts + 1} for $url (last error: ${e.message})")
+                delay(MIN_RETRY_INTERVAL_MS * (retryAttempts + 1))
+                resumeOffset = 0L
+                expectedTotal = 0L
             }
         }
-        throw lastError ?: IOException("Download failed after $maxRetry attempts")
+        @Suppress("UNREACHABLE_CODE")
+        throw IllegalStateException("download retry loop exited unexpectedly")
     }
 
     /** 临时文件当前大小（不存在为 0），作为续传起点。 */
-    private fun currentTempSize(url: String): Long =
-        File(tempDir(), tempFileName(url)).takeIf { it.exists() }?.length() ?: 0L
+    private fun currentTempSize(tempKey: String): Long =
+        File(tempDir(), tempFileName(tempKey)).takeIf { it.exists() }?.length() ?: 0L
 
     /** 网络层 IO 错误与服务端 5xx 可重试；4xx（鉴权/不存在/CF 拦截）重试无意义，直接失败。 */
     private fun isRetryable(e: Exception): Boolean {
@@ -277,14 +317,16 @@ class HttpDownloadManager @Inject constructor(
      *   跨会话续传的服务端校验：206 响应推算出的总长与记录不一致，
      *   说明服务端文件已变更，抛可重试 IO 异常放弃续传（临时文件随之删除，
      *   downloadToFile 的重试循环会把 resumeOffset 归零从头下载）。
+     * @param tempKey 临时文件/在飞请求/暂停标志的隔离 key。
      */
     private suspend fun doDownloadToFile(
         url: String,
         resumeOffset: Long,
         expectedTotal: Long,
+        tempKey: String,
         onProgress: (currentBytes: Long, totalBytes: Long) -> Unit
     ): File = withContext(Dispatchers.IO) {
-        val tempFile = File(tempDir(), tempFileName(url))
+        val tempFile = File(tempDir(), tempFileName(tempKey))
 
         // 续传前提：临时文件存在且长度与偏移一致。
         // 不一致（被系统清理/损坏/服务端文件已变更）时放弃续传，从头下载。
@@ -298,14 +340,12 @@ class HttpDownloadManager @Inject constructor(
             .apply { if (offset > 0L) header("Range", "bytes=$offset-") }
             .build()
         val call = ApiClient.downloadOkHttpClient.newCall(request)
-        runningCalls[url] = call
+        runningCalls[tempKey] = call
 
         try {
             call.execute().use { response ->
                 if (!response.isSuccessful) {
-                    // 416 Range Not Satisfiable：临时文件比服务端文件还长（服务端文件已变更），
-                    // 上层 isRetryable 判定 4xx 不可重试 → 直接失败；用户重试时
-                    // pausedUrls 已清空，downloadToFile 会删残片从头开始。
+                    // 416 由 downloadToFile 外层识别并转为“清零后立即从头下载”。
                     throw HttpDownloadException(response.code, url)
                 }
                 val body = response.body ?: throw IOException("Empty response body: $url")
@@ -358,55 +398,55 @@ class HttpDownloadManager @Inject constructor(
             }
             tempFile
         } catch (e: IOException) {
-            // 暂停请求（pause() 已把 url 写入 pausedUrls）：保留临时文件供续传；
+            // 暂停请求（pause() 已把 key 写入 pausedKeys）：保留临时文件供续传；
             // 其余失败路径删除残片，避免与重试写入混叠。
-            if (!pausedUrls.contains(url)) {
+            if (!pausedKeys.contains(tempKey)) {
                 runCatching { tempFile.delete() }
             }
-            // 外部 cancel(url)/pause(url) 或协程取消导致的中断 → 统一走 CancellationException，
+            // 外部 cancel(key)/pause(key) 或协程取消导致的中断 → 统一走 CancellationException，
             // 让 DownloadCenter 标 CANCELLED/PAUSED 而不是 FAILED。
             if (call.isCanceled() || !currentCoroutineContext().isActive) {
                 throw CancellationException("Download cancelled")
             }
             throw e
         } catch (e: Exception) {
-            if (!pausedUrls.contains(url)) {
+            if (!pausedKeys.contains(tempKey)) {
                 runCatching { tempFile.delete() }
             }
             throw e
         } finally {
-            runningCalls.remove(url)
+            runningCalls.remove(tempKey, call)
         }
     }
 
-    private fun deleteTempFile(url: String) {
-        val tempFile = File(tempDir(), tempFileName(url))
+    private fun deleteTempFile(tempKey: String) {
+        val tempFile = File(tempDir(), tempFileName(tempKey))
         if (tempFile.exists() && !tempFile.delete()) {
             Log.w(TAG, "Failed to delete temp file: ${tempFile.absolutePath}")
         }
     }
 
     /**
-     * 取消指定 URL 的下载。
+     * 取消指定临时文件 key 的下载（DownloadCenter 传入 record.id；默认兼容 url）。
      * Call.cancel() 会让阻塞中的 socket 读立即抛 IOException，
      * doDownloadToFile 捕获后映射为 CancellationException。
      * 取消 = 放弃续传：清除暂停标志并删除临时文件。
      */
-    fun cancel(url: String) {
-        pausedUrls.remove(url)
-        runningCalls.remove(url)?.cancel()
-        deleteTempFile(url)
+    fun cancel(key: String) {
+        pausedKeys.remove(key)
+        runningCalls.remove(key)?.cancel()
+        deleteTempFile(key)
     }
 
     /**
-     * 暂停指定 URL 的下载（区别于取消：保留临时文件待续传）。
+     * 暂停指定临时文件 key 的下载（区别于取消：保留临时文件待续传）。
      * 先写入暂停标志再 cancel 在飞请求——doDownloadToFile 的异常路径
-     * 检测到 pausedUrls 含 url 时会跳过临时文件删除；下次 downloadToFile
+     * 检测到 pausedKeys 含 key 时会跳过临时文件删除；下次 downloadToFile
      * 消费该标志后以临时文件长度作为 Range 续传起点。
      */
-    fun pause(url: String) {
-        pausedUrls.add(url)
-        runningCalls.remove(url)?.cancel()
+    fun pause(key: String) {
+        pausedKeys.add(key)
+        runningCalls.remove(key)?.cancel()
     }
 
     /** 服务端返回非 2xx 时抛出；用于区分"可重试的 5xx"与"重试无意义的 4xx"。 */

@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import android.util.Log
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import com.archive.core.api.SessionInterceptor
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -60,15 +61,26 @@ class SessionManager @Inject constructor(@ApplicationContext context: Context) {
 
     fun saveSession(cookie: String): Boolean {
         val sp = prefs ?: return false
+        // 统一规范化：WebView 回传的 "session=xxx; ..."、原生登录的裸值、手动粘贴的整段
+        // Cookie 头都归一成裸 session 值。否则 core 的 SessionInterceptor 会再拼一次
+        // "session="，发出 "session=session=xxx"，服务端判为无效会话 → 401 → 会话被清。
+        val normalized = SessionInterceptor.normalizeSessionValue(cookie)
+        if (normalized.isEmpty()) return false
         sp.edit()
-            .putString(KEY_SESSION_COOKIE, cookie)
+            .putString(KEY_SESSION_COOKIE, normalized)
             .putBoolean(KEY_IS_LOGGED_IN, true)
             .putLong(KEY_LOGIN_AT, System.currentTimeMillis())
             .apply()
         return true
     }
 
+    /**
+     * 返回**裸** session 值（兼容读取旧版本误存的 "session=xxx" / 整段 Cookie 头：
+     * 读出时同样规范化，老用户升级后无需重新登录）。
+     */
     fun getSessionCookie(): String? = prefs?.getString(KEY_SESSION_COOKIE, null)
+        ?.let { SessionInterceptor.normalizeSessionValue(it) }
+        ?.takeIf { it.isNotEmpty() }
 
     /**
      * 返回最近一次登录成功的时间戳（持久化），冷启动后仍可恢复。

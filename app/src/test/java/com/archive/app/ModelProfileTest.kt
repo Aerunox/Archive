@@ -104,4 +104,47 @@ class ModelProfileTest {
         assertTrue(decodeProfiles("not json").isEmpty())
         assertTrue(decodeProfiles(null).isEmpty())
     }
+
+    /**
+     * 回归：以前「任意一个档案配好」就让 configured=true，但该用途指派的档案是空的时
+     * 调用会直接报错。状态判断必须看该用途实际生效的档案。
+     */
+    @Test
+    fun `configured follows assigned profile rather than any profile`() {
+        val valid = profile("ok")
+        val incomplete = ModelProfile(id = "bad", name = "空档案", url = "", model = "")
+        val s = settings(listOf(valid, incomplete), translationId = "bad", visionId = "ok")
+
+        assertTrue("翻译指派的档案不完整，不能显示已配置", !s.configured)
+        assertTrue("识图指派的档案完整，应可用", s.visionConfigured)
+        assertTrue("两个用途没都配好，不能整体显示已配置", !s.fullyConfigured)
+    }
+
+    @Test
+    fun `vision purpose can be incomplete while translation works`() {
+        val valid = profile("ok")
+        val incomplete = ModelProfile(id = "bad", name = "空档案", url = "", model = "")
+        val s = settings(listOf(valid, incomplete), translationId = "ok", visionId = "bad")
+
+        assertTrue(s.configured)
+        assertTrue(!s.visionConfigured)
+        assertTrue(!s.fullyConfigured)
+    }
+
+    @Test
+    fun `legacy config still counts for both purposes`() {
+        val legacy = TranslationSettings(url = "https://old.example.com", model = "old-model")
+
+        assertTrue(legacy.configured)
+        assertTrue(legacy.visionConfigured)
+        assertTrue(legacy.fullyConfigured)
+    }
+
+    @Test
+    fun `legacy vision model with empty url is not configured`() {
+        val legacy = TranslationSettings(visionModel = "vision-only")
+
+        assertTrue(!legacy.configured)
+        assertTrue(!legacy.visionConfigured)
+    }
 }

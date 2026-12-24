@@ -196,6 +196,36 @@ object CloudflareManager {
     }
 
     /**
+     * 从 Cookie 头里取出某个 cookie 的全部非空值（按段名精确匹配，避免把其它 cookie
+     * 值里恰好包含 cf_clearance 子串的情况当成命中）。
+     */
+    private fun cookieValues(cookieHeader: String?, name: String): List<String> {
+        if (cookieHeader.isNullOrEmpty()) return emptyList()
+        return cookieHeader.split(';')
+            .map { it.trim() }
+            .filter { it.startsWith("$name=", ignoreCase = true) }
+            .mapNotNull { segment ->
+                segment.substringAfter('=', "").trim().takeIf { it.isNotEmpty() }
+            }
+    }
+
+    /**
+     * 从 Cookie 头里剔除指定 cookie 的某个旧值（其它 cookie 与同名新值原样保留）。
+     * 用于"旧 cf_clearance 与新值同时留在 CookieManager"时只缓存新值。
+     */
+    private fun withoutCookieValue(cookieHeader: String, name: String, value: String?): String {
+        if (value == null) return cookieHeader
+        return cookieHeader.split(';')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .filterNot { segment ->
+                segment.startsWith("$name=", ignoreCase = true) &&
+                    segment.substringAfter('=', "").trim() == value
+            }
+            .joinToString("; ")
+    }
+
+    /**
      * 返回当前已缓存的 cookie 字符串；若尚未过盾成功则为 null。
      */
     fun currentCookie(): String? = cachedCookie
@@ -242,7 +272,7 @@ object CloudflareManager {
             val startTime = if (BuildConfig.DEBUG) System.currentTimeMillis() else 0L
             cfScope.launch {
                 try {
-                    val ok = solveChallenge()
+                    val ok = solveChallenge(forceRefresh)
                     if (BuildConfig.DEBUG) {
                         Log.d(
                             "CloudflareManager",
@@ -274,7 +304,7 @@ object CloudflareManager {
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-    private suspend fun solveChallenge(): Boolean {
+    private suspend fun solveChallenge(forceRefresh: Boolean): Boolean {
         val context = appContext ?: return false
 
         return suspendCancellableCoroutine { cont ->
@@ -298,6 +328,34 @@ object CloudflareManager {
                 cookieManager.setAcceptCookie(true)
                 cookieManager.setAcceptThirdPartyCookies(challengeWebView, true)
 
+                // 旧的 cf_clearance 可能还留在共享 WebView CookieManager 里（上一次过盾写入并
+                // flush 过，或由内嵌注册页写入）。若不清掉/不比对，挑战页一加载完的轮询会把
+                // "仍存在的旧值"误判成本次通关成功，拿旧凭据重试仍 403；TTL 到期后的主动刷新
+                // 也只会把旧 cookie 再续 25 分钟，永远拿不到新值。因此这里两步都做：
+                //  1) 只让旧 cf_clearance 过期（host-only 与 Domain= 两种形态都覆盖），不碰其它 cookie；
+                //  2) 记下旧值，轮询必须看到"与旧值不同的 cf_clearance"才算成功（第 1 步被
+                //     WebView 实现忽略时也能兜住）。
+                val oldClearance = runCatching { cookieManager.getCookie(BASE_URL) }
+                    .getOrNull()
+                    ?.let { cookieValues(it, CF_CLEARANCE) }
+                    ?.firstOrNull()
+                if (oldClearance != null) {
+                    listOf(
+                        "$CF_CLEARANCE=; Max-Age=0; Path=/",
+                        "$CF_CLEARANCE=; Max-Age=0; Path=/; Domain=$HOST",
+                        "$CF_CLEARANCE=; Max-Age=0; Path=/; Domain=.$HOST",
+                    ).forEach { expired ->
+                        runCatching { cookieManager.setCookie(BASE_URL, expired) }
+                    }
+                    runCatching { cookieManager.flush() }
+                }
+                if (BuildConfig.DEBUG) {
+                    Log.d(
+                        "CloudflareManager",
+                        "solveChallenge(forceRefresh=$forceRefresh) hadOldClearance=${oldClearance != null}"
+                    )
+                }
+
                 // 与 cf_clearance 绑定的 UA：过盾与后续 OkHttp 请求必须保持一致
                 val userAgent = challengeWebView.settings.userAgentString ?: APP_USER_AGENT
 
@@ -316,15 +374,32 @@ object CloudflareManager {
                     if (cont.isActive) cont.resume(success)
                 }
 
-                // 轮询检测 cf_clearance cookie 是否出现
+                /**
+                 * 取"本次过盾新拿到的" cookie 头；未就绪返回 null。
+                 * 有旧值时要求存在至少一个与旧值不同的 cf_clearance（避免把 CookieManager
+                 * 里残留的旧值当成功）。
+                 */
+                fun freshCookieOrNull(): String? {
+                    val cookie = runCatching { cookieManager.getCookie(BASE_URL) }.getOrNull()
+                        ?: return null
+                    val values = cookieValues(cookie, CF_CLEARANCE)
+                    if (values.isEmpty()) return null
+                    if (oldClearance != null && values.none { it != oldClearance }) return null
+                    return cookie
+                }
+
+                // 轮询检测新的 cf_clearance cookie 是否出现
                 val pollRunnable = object : Runnable {
                     override fun run() {
                         if (finished) return
                         // 取 cookie 本身也可能抛错（第三方 WebView 实现的网络层可能只
                         // 捕获 IOException，SecurityException 会漏出来），失败即视为未就绪
-                        val cookie = runCatching { cookieManager.getCookie(BASE_URL) }.getOrNull()
-                        if (!cookie.isNullOrEmpty() && cookie.contains(CF_CLEARANCE)) {
-                            val clean = stripSessionTokens(cookie)
+                        val cookie = freshCookieOrNull()
+                        if (cookie != null) {
+                            // 若旧值仍与新值并存（清除未生效），缓存里只保留新值，避免请求
+                            // 带出两段 cf_clearance 导致服务端取到旧值。
+                            val withoutOld = withoutCookieValue(cookie, CF_CLEARANCE, oldClearance)
+                            val clean = stripSessionTokens(withoutOld)
                             cachedCookie = clean
                             cachedUserAgent = userAgent
                             cookieManager.flush()
@@ -407,9 +482,10 @@ object CloudflareManager {
                 // 超时兜底
                 mainHandler.postDelayed({
                     // 超时前再尝试取一次 cookie
-                    val cookie = runCatching { cookieManager.getCookie(BASE_URL) }.getOrNull()
-                    if (!cookie.isNullOrEmpty() && cookie.contains(CF_CLEARANCE)) {
-                        val clean = stripSessionTokens(cookie)
+                    val cookie = freshCookieOrNull()
+                    if (cookie != null) {
+                        val withoutOld = withoutCookieValue(cookie, CF_CLEARANCE, oldClearance)
+                        val clean = stripSessionTokens(withoutOld)
                         cachedCookie = clean
                         cachedUserAgent = userAgent
                         cookieManager.flush()

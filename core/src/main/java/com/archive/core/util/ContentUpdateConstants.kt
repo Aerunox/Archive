@@ -9,8 +9,13 @@ package com.archive.core.util
  */
 object ContentUpdateConstants {
 
-    /** 通知 contentIntent 的跳转目标（MainActivity 完整类名）。 */
-    const val ACTIVITY_CLASS_NAME = "com.archive.ui.MainActivity"
+    /**
+     * 通知 contentIntent 的跳转目标（MainActivity 完整类名）。
+     * 必须是 `:app` 模块实际声明的类（namespace/applicationId = com.archive.app，
+     * manifest 里 `.MainActivity` = com.archive.app.MainActivity）。此前写成了不存在的
+     * `com.archive.ui.MainActivity`，点通知时系统找不到 Activity，什么都不发生。
+     */
+    const val ACTIVITY_CLASS_NAME = "com.archive.app.MainActivity"
 
     /** 通知点击后打开内容更新页的 Intent extra 键。 */
     const val EXTRA_OPEN_CONTENT_UPDATES = "pawchive.extra.OPEN_CONTENT_UPDATES"

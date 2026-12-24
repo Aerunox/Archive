@@ -4,12 +4,15 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.navigation.NavHostController
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.navArgument
 import com.archive.app.ui.components.AppMenuController
 import com.archive.app.ui.components.LocalAppMenuController
@@ -75,7 +78,12 @@ object Routes {
 
 
 @Composable
-fun AppNavHost(navController: NavHostController) {
+fun AppNavHost(
+    navController: NavHostController,
+    /** 来自「内容更新」系统通知的一次性跳转请求；为 true 时在导航栈就绪后跳到通知中心并回调已处理。 */
+    openContentUpdates: Boolean = false,
+    onOpenContentUpdatesHandled: () -> Unit = {},
+) {
     val appViewModel: AppViewModel = hiltViewModel()
     val menuController = remember { AppMenuController() }
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -179,6 +187,19 @@ fun AppNavHost(navController: NavHostController) {
                 initialIndex = entry.arguments?.getInt("index") ?: 0,
             )
         }
+            }
+
+            // 从「内容更新」系统通知点进来：等 NavHost 把 graph 挂好（当前目的地出现）后，
+            // 一次性跳到通知中心。launchSingleTop 保证不会在栈顶叠出第二个通知页；
+            // 跳完立刻回调「已处理」，Activity 侧把 extra 清掉，重建/重进都不会重复导航。
+            // 放在 NavHost 之后声明，确保它的 effect 排在 NavHost 自身的初始化之后执行。
+            val backStackEntry by navController.currentBackStackEntryAsState()
+            LaunchedEffect(openContentUpdates, backStackEntry) {
+                if (!openContentUpdates || backStackEntry == null) return@LaunchedEffect
+                if (backStackEntry?.destination?.route != Routes.NOTIFICATIONS) {
+                    navController.navigate(Routes.NOTIFICATIONS) { launchSingleTop = true }
+                }
+                onOpenContentUpdatesHandled()
             }
 
             // Fullscreen reveal menu, rendered above every screen and bar; it

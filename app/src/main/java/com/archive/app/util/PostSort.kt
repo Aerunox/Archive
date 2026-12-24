@@ -5,7 +5,7 @@ import com.archive.app.domain.PostSummary
 import java.time.Instant
 import java.time.LocalDateTime
 import java.time.OffsetDateTime
-import java.time.ZoneOffset
+import java.time.ZoneId
 
 /**
  * 首页 / 搜索结果 / 收藏 / 作者-帖子 四个列表页共用的排序方式。
@@ -159,11 +159,19 @@ fun List<FavoritePost>.sortedFor(
     excerptOf = { it.content },
 )
 
-/** ISO 时间（可能不带时区）→ epoch 毫秒；解析不了给 0，即当成「最旧」。 */
+/**
+ * ISO 时间（可能不带时区）→ epoch 毫秒；解析不了给 0，即当成「最旧」。
+ *
+ * 带偏移的按绝对时刻比较；不带时区的按设备本地时间解释——与
+ * `Fmt.relativeIso` / `Fmt.isoDate` 的显示约定保持一致（此前这里按 UTC 解释，
+ * 与显示端相差一个时区，带偏移与不带偏移的时间混排时会排错）。
+ */
 fun publishedEpoch(iso: String?): Long {
     val raw = iso?.takeIf { it.isNotBlank() } ?: return 0L
     return runCatching { OffsetDateTime.parse(raw).toInstant().toEpochMilli() }
-        .recoverCatching { LocalDateTime.parse(raw).toInstant(ZoneOffset.UTC).toEpochMilli() }
+        .recoverCatching {
+            LocalDateTime.parse(raw).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+        }
         .recoverCatching { Instant.parse(raw).toEpochMilli() }
         .getOrDefault(0L)
 }

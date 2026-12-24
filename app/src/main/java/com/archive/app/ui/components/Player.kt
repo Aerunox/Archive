@@ -83,7 +83,9 @@ import kotlinx.coroutines.delay
  * 否则 DefaultMediaSourceFactory 认不出 m3u8。
  */
 private fun buildMediaSourceFactory(): DefaultMediaSourceFactory =
-    DefaultMediaSourceFactory(OkHttpDataSource.Factory(ApiClient.sharedOkHttpClient))
+    // 用 mediaOkHttpClient：sharedOkHttpClient 带 60s 总调用超时（callTimeout 覆盖读响应体全过程），
+    // 长视频或慢速 HLS 会在播放中途被整条掐断；mediaOkHttpClient 保留全部拦截器但没有总超时。
+    DefaultMediaSourceFactory(OkHttpDataSource.Factory(ApiClient.mediaOkHttpClient))
 
 /**
  * 视频元数据缓存（进程内）：播放器拿到 metadata 后写入，列表里的海报格据此

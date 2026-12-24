@@ -5,6 +5,7 @@ import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
 
 /**
  * API 门面（ARCH-009：职责拆分后的装配入口）。
@@ -17,6 +18,7 @@ import java.security.MessageDigest
  *
  * 公开签名保持不变（publicApi / authApi / loginApi / sharedOkHttpClient /
  * imageOkHttpClient / clearMemoryCache），既有调用方无需改动。
+ * 1.0.7 修复新增 [mediaOkHttpClient]：流式媒体播放专用（无 callTimeout，保留全部拦截器）。
  */
 object ApiClient {
 
@@ -33,6 +35,20 @@ object ApiClient {
      * Cloudflare 拦截返回 403，因此图片加载必须使用此客户端。
      */
     val sharedOkHttpClient: OkHttpClient by lazy { httpClientFactory.createApiClient() }
+
+    /**
+     * 流式媒体播放专用客户端（无 callTimeout；保留 [sharedOkHttpClient] 的连接池与全部拦截器）。
+     *
+     * [sharedOkHttpClient] 带 60s 总调用超时，而 OkHttp 的 callTimeout 覆盖"读完响应体"的全过程：
+     * ExoPlayer 的 OkHttpDataSource 对渐进式 mp4/mp3（`file.pawchive.pw/data...` 直链）只发一次
+     * Call 顺序读完整个文件，超过 60 秒就会被取消 → 播放中断。播放器必须使用本客户端。
+     * （HLS 的 m3u8 与短分片不受影响，但统一走这里最简单。）
+     */
+    val mediaOkHttpClient: OkHttpClient by lazy {
+        sharedOkHttpClient.newBuilder()
+            .callTimeout(0, TimeUnit.MILLISECONDS)
+            .build()
+    }
 
     /**
      * 大文件下载专用客户端（无 callTimeout、无内存缓存拦截器）。

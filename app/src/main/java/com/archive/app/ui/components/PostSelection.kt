@@ -42,6 +42,7 @@ import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
 import com.archive.data.repository.BlockedCreatorManager
+import com.archive.app.domain.Attachment
 import com.archive.app.domain.PostSummary
 import com.archive.app.ui.design.AppSpinner
 import com.archive.app.ui.design.AppText
@@ -49,6 +50,7 @@ import com.archive.app.ui.design.AppTextStyle
 import com.archive.app.ui.design.lucide.LucideIcons
 import com.archive.app.ui.theme.LocalPurrColors
 import dagger.hilt.android.lifecycle.HiltViewModel
+import org.json.JSONObject
 import javax.inject.Inject
 
 /** 帖子在多选里的身份：与下标无关，所以滚动、翻页、跨页面都稳定。 */
@@ -62,17 +64,22 @@ fun PostSummary.selectionKey(): PostKey = PostKey(service, creatorId, postId)
  * 放在根组件上由所有列表页共享（见 [LocalPostSelection]）：长按任意列表里的帖子即可进入多选，
  * 不需要每个列表页各自接线；选中集合按 [PostKey] 记录，因此列表滚动、复用项回收都不会错位。
  */
-class PostSelectionState(initial: Set<PostKey> = emptySet()) {
+class PostSelectionState(
+    initial: Set<PostKey> = emptySet(),
+    /** 随 [Saver] 一起恢复的选中帖子本体；只保留仍在 [initial] 里的 key，保证与选中集合一致。 */
+    initialPosts: Map<PostKey, PostSummary> = emptyMap(),
+) {
 
     var selected by mutableStateOf(initial)
         private set
 
     /**
      * 选中项对应的帖子本体：屏蔽帖子时要把标题 / 封面一起写进名单，
-     * 屏蔽管理页才能用主页同款卡片展示。
-     * （不参与状态保存，配置变更后只剩 key，影响仅限「卡片信息不如刚勾选时全」。）
+     * 屏蔽管理页才能用主页同款卡片展示。随 [Saver] 一起持久化（JSON），
+     * 因此 Activity 重建 / 进程恢复后仍能真正写入屏蔽名单，不需要再次长按选中。
      */
-    val selectedPosts = mutableMapOf<PostKey, PostSummary>()
+    val selectedPosts: MutableMap<PostKey, PostSummary> =
+        initialPosts.filterKeys { it in initial }.toMutableMap()
 
     /** 有选中项即处于多选模式。 */
     val active: Boolean get() = selected.isNotEmpty()
@@ -98,18 +105,79 @@ class PostSelectionState(initial: Set<PostKey> = emptySet()) {
     }
 
     companion object {
-        /** 配置变更（旋转、切主题）后仍保留选中项。 */
+        /**
+         * 配置变更 / Activity 重建 / 进程恢复后仍保留选中项**及其帖子本体**。
+         *
+         * 每个选中项编码成一个 JSON 对象（同时兼容旧版的 `service|creatorId|postId` 纯 key 格式）：
+         * JSON 会转义任意分隔符/引号，因此 key 里出现 `|`、换行等字符也不会把 key 弄错或丢掉。
+         * 只保存屏蔽帖子实际需要的字段：service/creatorId/postId/title/published/cover.path/previewOnly
+         * （外加 excerpt 与 cover.name，便于还原出与原来一致的 PostSummary）。
+         */
         val Saver = listSaver<PostSelectionState, String>(
-            save = { state -> state.selected.map { "${it.service}|${it.creatorId}|${it.postId}" } },
+            save = { state ->
+                state.selected.map { key ->
+                    val obj = JSONObject()
+                    obj.put("s", key.service)
+                    obj.put("c", key.creatorId)
+                    obj.put("p", key.postId)
+                    state.selectedPosts[key]?.let { post ->
+                        obj.put("hasPost", true)
+                        obj.put("title", post.title)
+                        post.excerpt?.let { obj.put("excerpt", it) }
+                        post.published?.let { obj.put("published", it) }
+                        post.cover?.path?.let { obj.put("cover", it) }
+                        post.cover?.name?.let { obj.put("coverName", it) }
+                        obj.put("previewOnly", post.previewOnly)
+                    }
+                    obj.toString()
+                }
+            },
             restore = { saved ->
-                PostSelectionState(
-                    saved.mapNotNull { raw ->
+                val selected = LinkedHashSet<PostKey>()
+                val posts = LinkedHashMap<PostKey, PostSummary>()
+                saved.forEach { raw ->
+                    val trimmed = raw.trim()
+                    if (trimmed.startsWith("{")) {
+                        runCatching {
+                            val obj = JSONObject(trimmed)
+                            val key = PostKey(
+                                obj.getString("s"),
+                                obj.getString("c"),
+                                obj.getString("p"),
+                            )
+                            selected.add(key)
+                            if (obj.optBoolean("hasPost", false)) {
+                                val previewOnly = obj.optBoolean("previewOnly", false)
+                                posts[key] = PostSummary(
+                                    service = key.service,
+                                    creatorId = key.creatorId,
+                                    postId = key.postId,
+                                    title = obj.optString("title", ""),
+                                    excerpt = obj.nullableString("excerpt"),
+                                    published = obj.nullableString("published"),
+                                    cover = obj.nullableString("cover")?.let { path ->
+                                        Attachment(
+                                            name = obj.nullableString("coverName"),
+                                            path = path,
+                                            previewOnly = previewOnly,
+                                        )
+                                    },
+                                    previewOnly = previewOnly,
+                                )
+                            }
+                        }
+                    } else {
+                        // 兼容旧版：只保存了 key（"service|creatorId|postId"）。
                         val parts = raw.split("|")
-                        if (parts.size == 3) PostKey(parts[0], parts[1], parts[2]) else null
-                    }.toSet(),
-                )
+                        if (parts.size == 3) selected.add(PostKey(parts[0], parts[1], parts[2]))
+                    }
+                }
+                PostSelectionState(initial = selected, initialPosts = posts)
             },
         )
+
+        private fun JSONObject.nullableString(name: String): String? =
+            if (has(name) && !isNull(name)) getString(name) else null
     }
 }
 

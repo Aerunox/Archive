@@ -138,7 +138,15 @@ class ActivityFinder @Inject constructor() {
  * back stack across theme changes.
  */
 @Composable
-fun ArchiveRoot(appViewModel: AppViewModel = hiltViewModel()) {
+fun ArchiveRoot(
+    appViewModel: AppViewModel = hiltViewModel(),
+    /**
+     * 来自「内容更新」系统通知的一次性跳转请求（MainActivity 读取 Intent extra 后传入）。
+     * 只有设置已加载、年龄门 / BaseUrl 门都通过、主界面真正出现后，才由 AppNavHost 消费并跳到通知页。
+     */
+    openContentUpdates: Boolean = false,
+    onOpenContentUpdatesHandled: () -> Unit = {},
+) {
     val settings by appViewModel.state.collectAsStateWithLifecycle()
     val navController: NavHostController = rememberNavController()
 
@@ -362,7 +370,11 @@ fun ArchiveRoot(appViewModel: AppViewModel = hiltViewModel()) {
                         // 界面语言由 MainActivity.attachBaseContext 套用（切语言时 recreate 生效）。
                         // 这里刻意**不**替换 Context —— 换成 ContextImpl 会让 hiltViewModel() 抛
                         // 「Expected an activity context」，导致启动即崩。
-                        AppNavHost(navController)
+                        AppNavHost(
+                            navController = navController,
+                            openContentUpdates = openContentUpdates,
+                            onOpenContentUpdatesHandled = onOpenContentUpdatesHandled,
+                        )
                     }
                 }
                 // 多选操作条浮在最上层：已选 N 项 +「屏蔽作者」/「屏蔽帖子」+「取消」

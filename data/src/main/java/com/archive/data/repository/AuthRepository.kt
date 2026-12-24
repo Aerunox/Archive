@@ -1,6 +1,7 @@
 package com.archive.data.repository
 
 import android.content.Context
+import android.util.Log
 import com.archive.data.R
 import com.archive.core.error.AppError
 import com.archive.core.api.ApiCallHandler
@@ -28,7 +29,9 @@ class AuthRepository @Inject constructor(
     @ApplicationContext private val context: Context,
     private val sessionManager: SessionManager,
     private val localDataCleaner: LocalDataCleaner,
-    private val pendingFavoriteActionRepository: PendingFavoriteActionRepository
+    private val pendingFavoriteActionRepository: PendingFavoriteActionRepository,
+    private val downloadCenter: DownloadCenter,
+    private val bookmarkManager: BookmarkManager,
 ) {
 
     /** 登录成功后的宽限期（毫秒）：期间单个 401 不立即清除会话，防止"登录失效"误判导致登录循环 */
@@ -43,6 +46,8 @@ class AuthRepository @Inject constructor(
          * 写入收藏成功后按此路径前缀失效内存缓存。
          */
         const val FAVORITES_PATH = "/api/v1/account/favorites"
+
+        const val TAG = "AuthRepository"
     }
 
     /**
@@ -91,6 +96,9 @@ class AuthRepository @Inject constructor(
                     sessionManager.saveSession(sessionCookie)
                     sessionManager.saveUsername(username)
                     lastLoginAt = System.currentTimeMillis()
+                    // 登录成功会解锁离线收藏补写：若队列在未登录期间被保留（如会话过期后重新登录），
+                    // 必须重新调度 Worker，不能等下一次进程重启。
+                    schedulePendingFavoriteSync()
                     Result.success(username)
                 } else {
                     Result.failure(AppError.Business("登录失败，服务器未返回 session cookie"))
@@ -99,6 +107,17 @@ class AuthRepository @Inject constructor(
                 Result.failure(AppError.from(e))
             }
         }
+    }
+
+    /**
+     * 登录成功或 WebView 成功导入会话后重新调度离线收藏补写。
+     *
+     * 供 UI 的 WebView 导入路径直接调用；登录方法内部也复用同一入口。
+     * 调度失败只记日志，不能影响登录/导入结果。
+     */
+    fun schedulePendingFavoriteSync() {
+        runCatching { pendingFavoriteActionRepository.scheduleSync() }
+            .onFailure { Log.w(TAG, "schedule pending favorite sync failed", it) }
     }
 
     /**
@@ -223,6 +242,10 @@ class AuthRepository @Inject constructor(
      */
     suspend fun logout(): Result<Unit> {
         return withContext(Dispatchers.IO) {
+            // 先取消并等待所有下载任务收尾（清暂停标志、删临时文件、写 CANCELLED、撤销通知），
+            // 再清历史，避免任务在清空后继续运行并把文件写入下载目录。
+            runCatching { downloadCenter.cancelAll() }
+                .onFailure { Log.w(TAG, "cancel all downloads before logout failed", it) }
             // 清除当前账号的本地数据（收藏/历史/下载）以实现数据隔离
             localDataCleaner.clearAllLocalData()
             sessionManager.clearSession()
@@ -354,7 +377,13 @@ class AuthRepository @Inject constructor(
                 val result = ApiCallHandler.safeApiCallUnit {
                     api.addCreatorToFavorites(service, creatorId)
                 }
-                apiResultToResult(result).onSuccess { invalidateFavoritesCache() }
+                apiResultToResult(result).onSuccess {
+                    invalidateFavoritesCache()
+                    // 云端成功才同步本地索引（“隐藏已收藏创作者”过滤与备份导出使用）。
+                    // 本地索引写失败不能把云端成功改写成失败，只记日志。
+                    runCatching { bookmarkManager.bookmarkCreator(service, creatorId) }
+                        .onFailure { Log.w(TAG, "bookmark creator locally failed: $service/$creatorId", it) }
+                }
             }
         }
     }
@@ -376,7 +405,11 @@ class AuthRepository @Inject constructor(
                 val result = ApiCallHandler.safeApiCallUnit {
                     api.removeCreatorFromFavorites(service, creatorId)
                 }
-                apiResultToResult(result).onSuccess { invalidateFavoritesCache() }
+                apiResultToResult(result).onSuccess {
+                    invalidateFavoritesCache()
+                    runCatching { bookmarkManager.unbookmarkCreator(service, creatorId) }
+                        .onFailure { Log.w(TAG, "unbookmark creator locally failed: $service/$creatorId", it) }
+                }
             }
         }
     }

@@ -8,6 +8,8 @@ import com.archive.data.download.DownloadFeedback
 import com.archive.data.download.DownloadNotificationController
 import dagger.hilt.android.qualifiers.ApplicationContext
 import android.content.Context
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -113,14 +115,24 @@ class DownloadCenter @Inject constructor(
     // 正在执行的下载任务（dedupKey -> true）
     private val activeDownloads = ConcurrentHashMap<String, Boolean>()
 
+    /** 活跃下载条目：job 用于取消/等待；dedupKey 用于在最后一个同指纹任务退出时释放去重标记。 */
+    private data class ActiveDownload(val job: Job, val dedupKey: String)
+
     /**
-     * 正在执行的下载协程（recordId -> Job）。
+     * 正在执行的下载协程（recordId -> ActiveDownload）。
      *
-     * 协程级取消（Job.cancel）覆盖任务全生命周期（下载阶段 + 临时文件→目标流写出阶段）；
-     * 协程退出时在 finally 中按 Job 身份条件移除，与 activeDownloads 一样
-     * 以 finally 为唯一清理点。
+     * 启动、取消、等待和清理都以 record.id 为粒度；同一 record.id 同时只允许一个
+     * 活跃 job。协程级取消（Job.cancel）覆盖任务全生命周期（Wi-Fi/许可等待 + 下载 +
+     * 临时文件→目标流写出阶段），清理在统一 finally 中按 Job 身份条件执行。
      */
-    private val activeJobs = ConcurrentHashMap<String, Job>()
+    private val activeJobs = ConcurrentHashMap<String, ActiveDownload>()
+
+    /** 保护 activeJobs / activeDownloads 的“检查并启动”和“按身份清理”原子性。 */
+    private val launchLock = Any()
+
+    /** cancelAll 执行期间拒绝新 job 启动，避免清理循环结束后仍有刚启动的任务漏网。 */
+    @Volatile
+    private var cancelAllInProgress = false
 
     /**
      * 已请求暂停的记录 ID（pause() 写入、协程 CancellationException 处理路径消费）。
@@ -205,7 +217,7 @@ class DownloadCenter @Inject constructor(
 
         // 去重：相同指纹且正在下载的任务不重复入队
         historyManager.findActiveByDedupKey(key)?.let { record ->
-            if (activeDownloads.containsKey(key)) {
+            if (activeDownloads.containsKey(key) || activeJobs.containsKey(record.id)) {
                 Log.d(TAG, "enqueueDownload: dedup hit, returning existing record ${record.id}")
                 feedback.alreadyQueued(record.fileName)
                 return@withLock record.id
@@ -237,109 +249,126 @@ class DownloadCenter @Inject constructor(
         record.id
     }
 
-    private fun launchDownload(record: DownloadRecord) {
-        val key = record.dedupKey ?: return
-        activeDownloads[key] = true
-
-        val job = scope.launch {
-            // 仅 Wi-Fi 下载（FEATURE 设置项扩展批次二）：
-            // 开启后无 Wi-Fi 时任务保持 PENDING 并挂起等待，不占用并发许可；
-            // 等待期间可被取消/暂停（cancel/pause 已把记录写入对应状态）。
-            try {
-                waitUntilWifiIfConfigured()
-            } catch (e: CancellationException) {
-                withContext(NonCancellable) {
-                    if (pausedRecordIds.remove(record.id)) {
-                        val progress = lastProgress.remove(record.id) ?: 0
-                        val (bytes, total) = lastBytes.remove(record.id) ?: (0L to 0L)
-                        historyManager.updateStatusAndCheckpoint(
-                            record.id, DownloadStatus.PAUSED, progress, bytes, total
-                        )
-                        notificationController.taskEnded(
-                            record.copy(status = DownloadStatus.PAUSED, progress = progress)
-                        )
-                    } else {
-                        lastProgress.remove(record.id)
-                        lastBytes.remove(record.id)
-                        historyManager.updateStatusAndCheckpoint(
-                            record.id, DownloadStatus.CANCELLED, 0, 0, 0
-                        )
-                        notificationController.taskEnded(record.copy(status = DownloadStatus.CANCELLED))
-                    }
-                }
-                activeDownloads.remove(key)
-                activeJobs.remove(record.id, currentCoroutineContext().job)
-                throw e
+    /**
+     * 原子启动一个下载协程：同一 record.id 同时只允许一个活跃 job。
+     *
+     * 用 UNDISPATCHED 启动 + 启动闸门：在 launchLock 内先让协程进入 try/finally
+     * 并挂在闸门上，再登记 activeJobs、放行；cancel/pause 读取 activeJobs 也在
+     * launchLock 内，因此不可能出现“job 已取消但协程未进入 try/finally”的清理盲区。
+     * 同时避免 enqueue、retry、requestResume 竞争时重复启动。
+     *
+     * @return true = 本次启动了新 job；false = 该记录已有活跃 job，本次未启动。
+     */
+    private fun launchDownload(record: DownloadRecord): Boolean {
+        // 旧版本迁移记录 dedupKey 可能为 null：用 record.id 构造仅本进程使用的键，
+        // 让 retry/自愈仍能工作，不因缺少指纹直接静默失败。
+        val key = record.dedupKey ?: "legacy:${record.id}"
+        synchronized(launchLock) {
+            if (cancelAllInProgress) {
+                Log.d(TAG, "launchDownload: rejected during cancelAll: ${record.id}")
+                return false
             }
-            // 并发上限：可配置（1–5，默认 5）。5 为文件服务器运维方要求的硬上限。
-            // 超过上限的任务在此挂起等待，有下载完成释放许可后才继续。
+            if (activeJobs.containsKey(record.id)) {
+                Log.d(TAG, "launchDownload: record already active: ${record.id}")
+                return false
+            }
+            val startGate = CompletableDeferred<Unit>()
+            // UNDISPATCHED：立即在当前线程运行到 startGate.await()，确保 try/finally
+            // 已经建立；随后才登记 activeJobs 并放行。
+            val job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                runDownloadJob(record, startGate)
+            }
+            activeDownloads[key] = true
+            activeJobs[record.id] = ActiveDownload(job, key)
+            startGate.complete(Unit)
+        }
+        return true
+    }
+
+    /**
+     * 单个下载任务完整生命周期：Wi-Fi 等待、并发许可等待、实际下载都在同一个
+     * try/catch/finally 内；任何阶段被 pause/cancel 取消，都统一落终态并清理。
+     */
+    private suspend fun runDownloadJob(record: DownloadRecord, startGate: CompletableDeferred<Unit>) {
+        try {
+            startGate.await()
+            waitUntilWifiIfConfigured()
+            // 并发上限：可配置（1–5，默认 5）。超过上限的任务在此挂起等待；
+            // 等待许可期间被取消/暂停也会进入下面的 catch（此前这是清理盲区）。
             withDownloadPermit {
-                try {
-                    executeDownload(record)
-                } catch (e: CancellationException) {
-                    // 协程取消路径分两支：
-                    // - 暂停（pause 写入 pausedRecordIds）→ 标 PAUSED，临时文件保留待续传
-                    // - 取消 → 标 CANCELLED，临时文件已由 HttpDownloadManager.cancel 删除
-                    // 状态写入用 NonCancellable 包裹：协程已处于取消态，
-                    // 不包裹的话 Room suspend UPDATE 会在第一个挂起点被取消吞掉。
-                    withContext(NonCancellable) {
-                        if (pausedRecordIds.remove(record.id)) {
-                            val progress = lastProgress.remove(record.id) ?: 0
-                            val (bytes, total) = lastBytes.remove(record.id) ?: (0L to 0L)
-                            Log.d(
-                                TAG,
-                                "Download paused: record=${record.id} progress=$progress bytes=$bytes"
-                            )
-                            historyManager.updateStatusAndCheckpoint(
-                                record.id, DownloadStatus.PAUSED, progress, bytes, total
-                            )
-                            notificationController.taskEnded(
-                                record.copy(status = DownloadStatus.PAUSED, progress = progress)
-                            )
-                        } else {
-                            lastProgress.remove(record.id)
-                            lastBytes.remove(record.id)
-                            Log.d(TAG, "Download cancelled: record=${record.id}")
-                            historyManager.updateStatusAndCheckpoint(
-                                record.id, DownloadStatus.CANCELLED, 0, 0, 0
-                            )
-                            notificationController.taskEnded(
-                                record.copy(status = DownloadStatus.CANCELLED)
-                            )
-                        }
-                    }
-                    throw e
-                } catch (e: Exception) {
-                    val progress = lastProgress.remove(record.id) ?: 0
-                    lastBytes.remove(record.id)
-                    Log.e(TAG, "Download failed: record=${record.id}", e)
-                    historyManager.updateStatus(
-                        record.id,
-                        DownloadStatus.FAILED,
-                        progress = progress,
-                        errorMessage = e.message ?: "Download failed"
-                    )
-                    notificationController.taskEnded(
-                        record.copy(
-                            status = DownloadStatus.FAILED,
-                            progress = progress,
-                            errorMessage = e.message ?: "Download failed"
-                        )
-                    )
-                    // 失败也要有反馈（站点 404 / 链接过期 / 网络中断等）
-                    feedback.failed(record.fileName)
-                } finally {
-                    activeDownloads.remove(key)
-                    // BUG-004 fix: 按 Job 身份条件移除——若协程退出后同记录已重新入队
-                    // （retry/再点下载），新 Job 已占位，这里不能误删。
-                    activeJobs.remove(record.id, currentCoroutineContext().job)
-                }
+                executeDownload(record)
+            }
+        } catch (e: CancellationException) {
+            // 协程取消路径分两支：
+            // - 暂停（pause 写入 pausedRecordIds）→ 标 PAUSED，临时文件保留待续传
+            // - 取消 → 标 CANCELLED，临时文件已由 HttpDownloadManager.cancel 删除
+            // 状态写入用 NonCancellable 包裹：协程已处于取消态，
+            // 不包裹的话 Room suspend UPDATE 会在第一个挂起点被取消吞掉。
+            withContext(NonCancellable) {
+                finishCancelled(record)
+            }
+            throw e
+        } catch (e: Exception) {
+            val progress = lastProgress.remove(record.id) ?: 0
+            lastBytes.remove(record.id)
+            Log.e(TAG, "Download failed: record=${record.id}", e)
+            historyManager.updateStatus(
+                record.id,
+                DownloadStatus.FAILED,
+                progress = progress,
+                errorMessage = e.message ?: "Download failed"
+            )
+            notificationController.taskEnded(
+                record.copy(
+                    status = DownloadStatus.FAILED,
+                    progress = progress,
+                    errorMessage = e.message ?: "Download failed"
+                )
+            )
+            // 失败也要有反馈（站点 404 / 链接过期 / 网络中断等）
+            feedback.failed(record.fileName)
+        } finally {
+            // 唯一清理点：无论正常/失败/取消，都按 Job 身份移除。
+            cleanupActive(record.id, currentCoroutineContext().job)
+        }
+    }
+
+    /** 取消路径统一收尾：用暂停标志区分 PAUSED/CANCELLED，并清理内存进度。 */
+    private suspend fun finishCancelled(record: DownloadRecord) {
+        if (pausedRecordIds.remove(record.id)) {
+            val progress = lastProgress.remove(record.id) ?: 0
+            val (bytes, total) = lastBytes.remove(record.id) ?: (0L to 0L)
+            Log.d(TAG, "Download paused: record=${record.id} progress=$progress bytes=$bytes")
+            historyManager.updateStatusAndCheckpoint(
+                record.id, DownloadStatus.PAUSED, progress, bytes, total
+            )
+            notificationController.taskEnded(
+                record.copy(status = DownloadStatus.PAUSED, progress = progress)
+            )
+        } else {
+            lastProgress.remove(record.id)
+            lastBytes.remove(record.id)
+            Log.d(TAG, "Download cancelled: record=${record.id}")
+            historyManager.updateStatusAndCheckpoint(
+                record.id, DownloadStatus.CANCELLED, 0, 0, 0
+            )
+            notificationController.taskEnded(record.copy(status = DownloadStatus.CANCELLED))
+        }
+    }
+
+    /**
+     * 清理活跃标记：只有 activeJobs 仍指向当前 job 才移除；同一 dedupKey 还有其它
+     * 活跃记录时不释放 activeDownloads。全部操作在 launchLock 内，保证“清理/启动”原子。
+     */
+    private fun cleanupActive(recordId: String, job: Job) {
+        synchronized(launchLock) {
+            val active = activeJobs[recordId] ?: return
+            if (active.job !== job) return
+            activeJobs.remove(recordId, active)
+            if (activeJobs.values.none { it.dedupKey == active.dedupKey }) {
+                activeDownloads.remove(active.dedupKey, true)
             }
         }
-        activeJobs[record.id] = job
-        // 防御：协程可能在首次挂起前就同步失败退出，且 finally 先于上一行执行，
-        // 此时上面写入的是已完成的 Job，补一次条件清理。
-        if (job.isCompleted) activeJobs.remove(record.id, job)
     }
 
     /**
@@ -458,7 +487,8 @@ class DownloadCenter @Inject constructor(
                 url,
                 opened.outputStream,
                 resumeOffset = record.tempOffset,
-                expectedTotal = record.tempTotal
+                expectedTotal = record.tempTotal,
+                tempKey = recordId
             ) { currentBytes, totalBytes ->
                 // 通知栏进度（控制器内部自带 500ms 节流与 EMA 测速）：
                 // 每次 64KB 读块都上报，不受下方 5% Room 写入步长限制，
@@ -538,50 +568,35 @@ class DownloadCenter @Inject constructor(
      * 取消语义：协程级取消（Job.cancel）覆盖包括"临时文件→目标流写出阶段"在内的
      * 所有执行阶段；同时取消在飞 HTTP Call，解除阻塞中的 socket 读，
      * HttpDownloadManager 会将其映射为 CancellationException → 记录标 CANCELLED。
-     * 不在这里提前清 activeDownloads：提前清掉去重标记会在"点了取消但协程尚未退出"
-     * 的窗口期内放行同记录二次入队，第二路 RUNNING 进度会把已落盘的 COMPLETED/100
-     * 覆盖回 RUNNING/99。标记的清理统一交给协程 finally。
+     * 不在调用方提前清 activeDownloads/activeJobs：清理统一由协程 finally 按身份执行，
+     * 避免"点了取消但协程尚未退出"的窗口放行同记录二次入队。
      *
      * 若记录没有活跃协程（暂停中 / 待自愈的 PENDING），直接落 CANCELLED 终态，
-     * 避免状态滞留；同时清除暂停标志（取消 = 放弃续传）并通知栏落终态。
+     * 避免状态滞留；同时按 record.id 清除暂停标志/临时文件并通知栏落终态。
      */
     fun cancel(id: String) {
-        val job = activeJobs.remove(id)
-        // 先清暂停标志再 cancel 协程：catch 路径读取不到标志才会正确标 CANCELLED
+        val task = synchronized(launchLock) { activeJobs[id] }
+        // 先清暂停标志并取消 HTTP 调用/删除临时文件：catch 路径读取不到标志才会标 CANCELLED
         pausedRecordIds.remove(id)
-        cancelRemoteCall(id)
-        if (job == null) {
+        httpDownloadManager.cancel(id)
+        if (task != null) {
+            task.job.cancel()
+        } else {
             lastProgress.remove(id)
             lastBytes.remove(id)
             scope.launch {
                 // 内存快照可能尚未就绪（冷启动早期）：从 DB 兜底取记录发终态通知
                 val record = historyManager.getRecord(id)
                     ?: historyManager.getRecordFromDb(id)
-                historyManager.updateStatus(id, DownloadStatus.CANCELLED)
+                historyManager.updateStatusAndCheckpoint(
+                    id, DownloadStatus.CANCELLED, 0, 0, 0
+                )
                 record?.let {
                     notificationController.taskEnded(it.copy(status = DownloadStatus.CANCELLED))
                 }
             }
-        } else {
-            job.cancel()
         }
         Log.i(TAG, "cancel: record=$id")
-    }
-
-    /**
-     * 取消在飞的 HTTP 请求并删除续传临时文件（取消 = 放弃续传）。
-     * 内存快照查不到记录时（observeAll 首次发射前的冷启动窗口）从 DB 兜底取 url，
-     * 否则 cancel/pause 在该窗口内会静默无效。
-     */
-    private fun cancelRemoteCall(id: String) {
-        val record = historyManager.getRecord(id)
-        if (record != null) {
-            httpDownloadManager.cancel(record.url)
-        } else {
-            scope.launch {
-                historyManager.getRecordFromDb(id)?.let { httpDownloadManager.cancel(it.url) }
-            }
-        }
     }
 
     /**
@@ -594,27 +609,29 @@ class DownloadCenter @Inject constructor(
      * 协程 catch 路径负责落 PAUSED 状态并更新通知栏。
      */
     fun pause(id: String) {
-        val job = activeJobs[id] ?: run {
+        val task = synchronized(launchLock) { activeJobs[id] } ?: run {
             Log.w(TAG, "pause: no active job for record=$id")
             return
         }
-        pausedRecordIds.add(id)
-        job.cancel()
-        // 内存快照未就绪时（冷启动窗口）从 DB 兜底取 url；同 cancelRemoteCall 的理由
-        val record = historyManager.getRecord(id)
-        if (record != null) {
-            httpDownloadManager.pause(record.url)
-        } else {
-            scope.launch {
-                historyManager.getRecordFromDb(id)?.let { httpDownloadManager.pause(it.url) }
-            }
+        if (!task.job.isActive) {
+            Log.w(TAG, "pause: job already finishing for record=$id")
+            return
         }
+        pausedRecordIds.add(id)
+        // 暂停标志必须在 cancel 之前写入：否则 doDownloadToFile 的异常路径可能
+        // 先看到“未暂停”而把临时文件删掉（尤其慢 IO / 冷启动时）。
+        // HttpDownloadManager 按 record.id 管理，无需查内存快照/DB 取 url。
+        httpDownloadManager.pause(id)
+        task.job.cancel()
         Log.i(TAG, "pause: record=$id")
     }
 
     /**
      * 继续（恢复）暂停中的下载任务。
-     * 若 HttpDownloadManager 仍持有该 URL 的暂停标志（本次会话内暂停），
+     * 只处理数据库状态为 PAUSED 的记录；PENDING/RUNNING 不重复启动，
+     * CANCELLED/COMPLETED/FAILED 不在这里复活（FAILED 走显式 [retry]）。
+     *
+     * 若 HttpDownloadManager 仍持有该记录 ID 的暂停标志（本次会话内暂停），
      * downloadToFile 会消费标志并从临时文件长度处 Range 续传；
      * 跨应用重启的暂停记录（内存标志丢失）退回 Room 持久化断点
      * （tempOffset/tempTotal，FEAT-RESUME-RESTART）：服务端校验（206/416/总长比对）
@@ -625,9 +642,16 @@ class DownloadCenter @Inject constructor(
      */
     fun requestResume(id: String) {
         scope.launch {
-            val record = historyManager.getRecord(id) ?: return@launch
+            // 以 DB 状态为准，避免内存 StateFlow 尚未刷新时把刚取消的记录再次拉起。
+            val record = historyManager.getRecordFromDb(id)
+                ?: historyManager.getRecord(id)
+                ?: return@launch
             if (record.status != DownloadStatus.PAUSED) {
-                retry(id)
+                Log.i(TAG, "requestResume: ignore record=$id status=${record.status}")
+                return@launch
+            }
+            if (activeJobs.containsKey(id)) {
+                Log.d(TAG, "requestResume: record already active: $id")
                 return@launch
             }
             historyManager.updateStatus(
@@ -636,16 +660,38 @@ class DownloadCenter @Inject constructor(
                 progress = record.progress,
                 errorMessage = null
             )
-            launchDownload(record)
-            Log.i(TAG, "requestResume: record=$id")
+            if (launchDownload(record)) {
+                Log.i(TAG, "requestResume: record=$id")
+            } else {
+                Log.d(TAG, "requestResume: launch skipped, already active: $id")
+            }
         }
     }
 
-    /** 重试下载任务。 */
+    /**
+     * 重试下载任务：允许 FAILED / CANCELLED / PAUSED 显式重启；
+     * PENDING / RUNNING / COMPLETED 不改状态也不启动新 job。
+     * 已有活跃 job（含竞争启动）时直接返回，不会重复下载同一记录。
+     */
     suspend fun retry(id: String): String? {
-        val record = historyManager.getRecord(id) ?: return null
+        val record = historyManager.getRecordFromDb(id)
+            ?: historyManager.getRecord(id)
+            ?: return null
+        if (record.status != DownloadStatus.FAILED &&
+            record.status != DownloadStatus.CANCELLED &&
+            record.status != DownloadStatus.PAUSED
+        ) {
+            Log.i(TAG, "retry: ignore record=$id status=${record.status}")
+            return id
+        }
+        if (activeJobs.containsKey(id)) {
+            Log.d(TAG, "retry: record already active: $id")
+            return id
+        }
         historyManager.updateStatus(id, DownloadStatus.PENDING, progress = 0, errorMessage = null)
-        launchDownload(record)
+        if (!launchDownload(record)) {
+            Log.d(TAG, "retry: launch skipped, already active: $id")
+        }
         return id
     }
 
@@ -663,13 +709,65 @@ class DownloadCenter @Inject constructor(
         historyManager.clearAll()
     }
 
+    /**
+     * 取消并等待所有活跃下载任务完成收尾（登出/切换账号前调用）。
+     *
+     * 覆盖两种“活跃”：
+     * 1. 内存中有 job 的任务（含等待 Wi-Fi / 并发许可 / 下载 / 写出）——取消并 join，
+     *    等协程 catch/finally 写完 CANCELLED、撤销通知、清理 active 标记和临时文件；
+     * 2. 数据库仍为 PENDING/RUNNING/PAUSED 但没有 job 的遗留记录（例如暂停后重启）——
+     *    清暂停标志与临时文件，写 CANCELLED、撤销暂停通知。
+     *
+     * 完成后所有原活跃记录均为 CANCELLED；不删除任何下载历史记录（由调用方清理）。
+     * 使用 NonCancellable：即使调用方随后被取消，也要把状态写入和 join 做完再返回。
+     */
+    suspend fun cancelAll() = withContext(NonCancellable) {
+        synchronized(launchLock) { cancelAllInProgress = true }
+        try {
+            while (true) {
+                val tasks = synchronized(launchLock) { activeJobs.toMap() }
+                if (tasks.isNotEmpty()) {
+                    for ((id, task) in tasks) {
+                        pausedRecordIds.remove(id)
+                        httpDownloadManager.cancel(id)
+                        task.job.cancel()
+                    }
+                    tasks.values.forEach { it.job.join() }
+                    continue
+                }
+
+                val activeRecords = historyManager.getAllRecordsFromDb().filter {
+                    it.status == DownloadStatus.PENDING ||
+                        it.status == DownloadStatus.RUNNING ||
+                        it.status == DownloadStatus.PAUSED
+                }
+                if (activeRecords.isEmpty()) {
+                    // 防竞态复检：清记录期间可能恰有新 job 启动，回到循环顶部再取消/join 一轮。
+                    if (synchronized(launchLock) { activeJobs.isEmpty() }) break else continue
+                }
+                for (record in activeRecords) {
+                    pausedRecordIds.remove(record.id)
+                    httpDownloadManager.cancel(record.id)
+                    historyManager.updateStatusAndCheckpoint(
+                        record.id, DownloadStatus.CANCELLED, 0, 0, 0
+                    )
+                    lastProgress.remove(record.id)
+                    lastBytes.remove(record.id)
+                    notificationController.taskEnded(record.copy(status = DownloadStatus.CANCELLED))
+                }
+            }
+        } finally {
+            synchronized(launchLock) { cancelAllInProgress = false }
+        }
+    }
+
     /** 自愈：重启卡在 PENDING/RUNNING 的记录。 */
     suspend fun selfHealPending() {
         val pending = historyManager.getPendingRecords()
         for (record in pending) {
-            // legacy 记录（v1→v2 迁移前）dedupKey 为 null，ConcurrentHashMap.containsKey(null)
-            // 直接抛 NPE，整批自愈中断——跳过无法判重的记录。
-            if (record.dedupKey != null && !activeDownloads.containsKey(record.dedupKey)) {
+            // 以 record.id 判断是否已有活跃 job（不再用 dedupKey：legacy 记录可能为 null）；
+            // launchDownload 内部还有原子检查，自愈与用户点击竞争时也只会启动一个 job。
+            if (!activeJobs.containsKey(record.id)) {
                 Log.i(TAG, "selfHeal: restarting record=${record.id}")
                 launchDownload(record)
             }

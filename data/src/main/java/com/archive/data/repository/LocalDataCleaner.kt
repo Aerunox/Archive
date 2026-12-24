@@ -20,6 +20,10 @@ import javax.inject.Singleton
  * - 下载任务（WorkManager）
  * - 图片缓存（Coil）
  *
+ * 注意：进行中的下载不归本类管理。调用方（AuthRepository.logout）必须在调用本类前
+ * 先执行 DownloadCenter.cancelAll()，让任务删除临时文件并落 CANCELLED/撤销通知后，
+ * 再清理下载历史；否则任务会继续写入文件。
+ *
  * [wipeAllLocalData] 供设置页"清除本地全部数据"使用（FEATURE：设置项扩展批次三）：
  * 在隔离清理之上追加全量清除——屏蔽名单、阅读进度/播放位置、
  * 会话 Cookie 与全部应用设置；调用方负责在完成后重启应用使 UI 复位。

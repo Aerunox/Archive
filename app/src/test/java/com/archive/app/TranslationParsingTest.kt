@@ -80,4 +80,93 @@ class TranslationParsingTest {
         assertEquals("原标题", result.title)
         assertEquals("就是一段没有标记的译文", result.html)
     }
+
+    @Test
+    fun `strips uppercase json code fence`() {
+        val raw = "```JSON\n{\"title\":\"标题\",\"html\":\"<p>正文</p>\"}\n```"
+
+        val result = parsePostTranslation(raw, fallbackTitle = "原标题")
+
+        assertEquals("标题", result.title)
+        assertEquals("<p>正文</p>", result.html)
+    }
+
+    /** 回归：模型用 \uXXXX 输出非 ASCII 字符且 JSON 非法走修补路径时，正文不能残留字面量转义。 */
+    @Test
+    fun `unicode escapes are decoded on repaired json path`() {
+        val raw = "{\"title\":\"\\u6807\\u9898\",\"html\":\"<p>\\u4f60\\u597d\n第二段</p>\"}"
+
+        val result = parsePostTranslation(raw, fallbackTitle = "原标题")
+
+        assertEquals("标题", result.title)
+        assertEquals("<p>你好\n第二段</p>", result.html)
+    }
+
+    @Test
+    fun `escaped newlines do not get double transformed`() {
+        // JSON 里 `\\n` 表示字面量反斜杠+n，不应被当成换行；真正的换行保持换行。
+        // 故意夹一个字符串内的原始换行，让解析走正则修补 + unescape 路径。
+        val raw = "{\"title\":\"T\",\"html\":\"<p>a\\\\nb\nnext</p>\"}"
+
+        val result = parsePostTranslation(raw, fallbackTitle = "原标题")
+
+        assertEquals("<p>a\\nb\nnext</p>", result.html)
+    }
+
+    /** 只有标题哨兵、没有 HTML 哨兵时，去掉格式标记后再把剩余内容当正文。 */
+    @Test
+    fun `title sentinel without html sentinel does not leak markers`() {
+        val raw = "<<<TITLE\n标题\nTITLE>>>\n<p>正文</p>"
+
+        val result = parsePostTranslation(raw, fallbackTitle = "原标题")
+
+        assertEquals("标题", result.title)
+        assertEquals("<p>正文</p>", result.html)
+    }
+
+    @Test
+    fun `missing closing sentinel is rejected instead of treated as success`() {
+        val missingHtmlClose = "<<<TITLE\n标题\nTITLE>>>\n<<<HTML\n<p>半截正文"
+        val missingHtmlOpen = "<<<TITLE\n标题\nTITLE>>>\n<p>正文</p>\nHTML>>>"
+
+        assertTrue(
+            runCatching { parsePostTranslation(missingHtmlClose, "原标题") }.exceptionOrNull()
+                is IllegalStateException,
+        )
+        assertTrue(
+            runCatching { parsePostTranslation(missingHtmlOpen, "原标题") }.exceptionOrNull()
+                is IllegalStateException,
+        )
+    }
+
+    /** 模型漏转义反斜杠时（如 Windows 路径），未知转义要原样保留而不是吞掉反斜杠。 */
+    @Test
+    fun `unknown escapes are preserved on repaired json path`() {
+        val raw = "{\"title\":\"T\",\"html\":\"<p>C:\\Users\\Name\\Data\n第二行</p>\"}"
+
+        val result = parsePostTranslation(raw, fallbackTitle = "原标题")
+
+        assertEquals("<p>C:\\Users\\Name\\Data\n第二行</p>", result.html)
+    }
+
+    /** 译文正文里合法的 ``` 代码块不能被外层围栏清理误删。 */
+    @Test
+    fun `code fence inside translated html is preserved`() {
+        val raw = "<<<TITLE\n代码\nTITLE>>>\n<<<HTML\n<pre><code>```js\nconst a = 1\n```</code></pre>\nHTML>>>"
+
+        val result = parsePostTranslation(raw, fallbackTitle = "原标题")
+
+        assertTrue(result.html.contains("```js"))
+        assertTrue(result.html.endsWith("</code></pre>"))
+    }
+
+    @Test
+    fun `empty html sentinel is rejected`() {
+        val raw = "<<<TITLE\n标题\nTITLE>>>\n<<<HTML\n   \nHTML>>>"
+
+        assertTrue(
+            runCatching { parsePostTranslation(raw, "原标题") }.exceptionOrNull()
+                is IllegalStateException,
+        )
+    }
 }

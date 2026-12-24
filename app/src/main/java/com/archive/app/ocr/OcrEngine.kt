@@ -20,7 +20,8 @@ import kotlin.math.roundToInt
  *    阈值 0.3 二值化 → 2×2 膨胀 → 连通域取框 → 框内平均分 ≥ 0.5 才保留 → 按
  *    `distance = area * 1.6 / perimeter` 外扩（unclip）→ 映射回原图坐标。
  * 2. **行合并**：同一行被切碎的框并成一行（否则识别出的会是一堆碎片）。
- * 3. **识别（CRNN + CTC）**：每行缩放高度 48、宽度按比例（上限 320）→ 归一化 `(x/255 - 0.5)/0.5` →
+ * 3. **识别（CRNN + CTC）**：每行缩放高度 48、宽度按比例（不压缩；动态宽度模型按 natural 宽喂入，
+ *    固定宽度模型右侧补零）→ 归一化 `(x/255 - 0.5)/0.5` →
  *    greedy CTC 解码：丢掉 blank 与连续重复 → 行平均置信度 < 0.5 的整行丢弃。
  *
  * 这里是**纯 Kotlin** 实现（只用 ONNX Runtime 的 Java API，不碰任何 Android 类），
@@ -389,9 +390,19 @@ class OcrEngine private constructor(
         val targetH = REC_HEIGHT
         val ratio = box.width.toFloat() / box.height
         val natural = ceil(targetH * ratio).toInt()
-        // 宽的那一维按比例算，**不能压缩**：固定宽度模型要求把内容放左侧、右侧补零
-        val targetW = recInputWidth.takeIf { it > 0 } ?: min(REC_MAX_WIDTH, max(REC_MIN_WIDTH, natural))
-        val contentW = natural.coerceIn(REC_MIN_WIDTH, targetW)
+        // 宽的那一维按比例算，**不能压缩**：
+        // - 内置模型是动态宽度（recInputWidth == 0）：按 natural 原样喂入。之前把 natural
+        //   硬截到 REC_MAX_WIDTH=2048，长行（48*宽/高 > 2048）会被横向压扁成乱码；
+        // - 固定宽度模型保持原行为：内容放左侧、右侧补零。
+        val targetW: Int
+        val contentW: Int
+        if (recInputWidth > 0) {
+            targetW = recInputWidth
+            contentW = natural.coerceIn(REC_MIN_WIDTH, targetW)
+        } else {
+            targetW = max(REC_MIN_WIDTH, natural)
+            contentW = natural.coerceIn(REC_MIN_WIDTH, targetW)
+        }
 
         val cropped = image.crop(box.left, box.top, box.right, box.bottom).resized(contentW, targetH)
         lastRecInput = cropped
@@ -475,11 +486,10 @@ class OcrEngine private constructor(
         private const val REC_HEIGHT = 48
 
         /**
-         * 识别输入的宽度按 `48 * 宽高比` 算（PaddleOCR 用 batch 内的最大宽高比，不设 320 上限：
-         * 那个 320 只是默认形状提示，卡住它会把长行横向压扁成垃圾）。
-         * 这里只加一个内存上限。
+         * 识别输入的最小宽度。动态宽度模型按 `48 * 宽高比` 取 natural 宽（不设 320/2048 上限：
+         * 那个 320 只是默认形状提示，硬卡上限会把长行横向压扁成垃圾）；
+         * 固定宽度模型则按模型自身宽度在右侧补零。
          */
-        private const val REC_MAX_WIDTH = 2048
         private const val REC_MIN_WIDTH = 16
 
         /** Global.text_score：整行平均置信度低于它就丢弃（recognize() 里的行级过滤）。 */

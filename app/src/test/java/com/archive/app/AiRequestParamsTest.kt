@@ -1,8 +1,11 @@
 package com.archive.app
 
 import com.archive.app.data.TranslationSettings
+import com.archive.app.data.MIN_OUTPUT_TOKENS
+import com.archive.app.data.MIN_THINKING_BUDGET
 import com.archive.app.data.advancedParams
 import com.archive.app.data.appliedFeatureLabels
+import com.archive.app.data.resolveReasoningBudget
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonArray
@@ -92,5 +95,63 @@ class AiRequestParamsTest {
             listOf("深度思考·高（更深入）", "联网搜索"),
             TranslationSettings(deepThinking = true, thinkingLevel = 2, webSearch = true).labels(),
         )
+    }
+
+    /** 开关关闭时 max_tokens 原样保留，预算为 0。 */
+    @Test
+    fun `reasoning budget disabled keeps max tokens untouched`() {
+        val r = TranslationSettings(maxTokens = 1200).resolveReasoningBudget()
+
+        assertEquals(1200, r.maxTokens)
+        assertEquals(0, r.budgetTokens)
+    }
+
+    /**
+     * 回归：默认 max_tokens=1200 时开启深度思考，旧实现直接下发 budget_tokens=4096，
+     * max_tokens 小于思考预算，Anthropic 会拒绝、其他端点也容易只剩空回复。
+     * 修复后必须保证 max_tokens > budget_tokens 且正文至少留出 MIN_OUTPUT_TOKENS。
+     */
+    @Test
+    fun `reasoning budget always leaves room for output`() {
+        val levels = listOf(0, 1, 2)
+        for (level in levels) {
+            for (maxTokens in listOf(1200, 8000, 20000)) {
+                val r = TranslationSettings(
+                    deepThinking = true,
+                    thinkingLevel = level,
+                    maxTokens = maxTokens,
+                ).resolveReasoningBudget()
+
+                assertTrue("max_tokens 必须大于思考预算", r.maxTokens > r.budgetTokens)
+                assertTrue(
+                    "正文至少要留出 $MIN_OUTPUT_TOKENS token（level=$level, maxTokens=$maxTokens）",
+                    r.maxTokens - r.budgetTokens >= MIN_OUTPUT_TOKENS,
+                )
+                assertTrue("预算不能低于 Anthropic 下限 1024", r.budgetTokens >= MIN_THINKING_BUDGET)
+            }
+        }
+    }
+
+    /** 用户给的 max_tokens 足够大时，完整保留思考等级对应的预算。 */
+    @Test
+    fun `large max tokens keeps configured thinking budget`() {
+        val r = TranslationSettings(
+            deepThinking = true,
+            thinkingLevel = 2,
+            maxTokens = 20000,
+        ).resolveReasoningBudget()
+
+        assertEquals(16384, r.budgetTokens)
+        assertEquals(20000, r.maxTokens)
+    }
+
+    /** 默认配置开启思考时，拒绝把预算压到 1024 以下，并为正文留出空间。 */
+    @Test
+    fun `default max tokens is raised for thinking`() {
+        val r = TranslationSettings(deepThinking = true).resolveReasoningBudget()
+
+        assertTrue(r.maxTokens >= MIN_THINKING_BUDGET + MIN_OUTPUT_TOKENS)
+        assertEquals(1024, r.budgetTokens)
+        assertTrue(r.maxTokens > r.budgetTokens)
     }
 }

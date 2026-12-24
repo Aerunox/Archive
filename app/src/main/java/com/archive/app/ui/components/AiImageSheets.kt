@@ -21,6 +21,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -44,6 +45,8 @@ import com.archive.app.ui.design.AppTextField
 import com.archive.app.ui.design.AppTextStyle
 import com.archive.app.ui.design.lucide.LucideIcons
 import com.archive.app.ui.theme.LocalPurrColors
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 /** 图片 AI 面板的两个入口：摘要（打开即生成）与问答（打开即聚焦输入框）。 */
@@ -66,7 +69,9 @@ fun ViewerAiSheetHost(
     ask: suspend (String, List<AiTurn>, String) -> String,
     onDismiss: () -> Unit,
 ) {
-    if (mode == null) return
+    // 注意：所有 remember / LaunchedEffect 都必须在「mode == null 就 return」之前执行。
+    // 关闭面板只是 mode 变成 null，本 composable 仍在组合里 —— 状态必须留着（按 imageUrl 记忆），
+    // 重新打开才能看到上一次的摘要与多轮问答历史；已发出的请求也继续跑完并把结果缓存进这些状态。
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val colors = LocalPurrColors.current
@@ -79,8 +84,29 @@ fun ViewerAiSheetHost(
     var asking by remember(imageUrl) { mutableStateOf(false) }
     var askError by remember(imageUrl) { mutableStateOf<String?>(null) }
 
-    // 失败信息要能定位问题：有些异常（内存不足、链路错误、协程被取消）`message` 就是 null，
+    // 在途请求的 Job（不随 imageUrl 重建：换图时才能取消上一张图的任务）。
+    // 关闭面板**不**取消它们：允许跑完后把结果写进上面的状态，重开直接看缓存。
+    val summaryJob = remember { mutableStateOf<Job?>(null) }
+    val askJob = remember { mutableStateOf<Job?>(null) }
+
+    // 换图：取消上一张图的摘要 / 问答在途请求，避免旧图的结果写错地方
+    LaunchedEffect(imageUrl) {
+        summaryJob.value?.cancel()
+        summaryJob.value = null
+        askJob.value?.cancel()
+        askJob.value = null
+    }
+    // 离开查看器时宿主离开组合：顺手取消在途任务
+    DisposableEffect(Unit) {
+        onDispose {
+            summaryJob.value?.cancel()
+            askJob.value?.cancel()
+        }
+    }
+
+    // 失败信息要能定位问题：有些异常（内存不足、链路错误等）`message` 就是 null，
     // 只显示「失败」等于把线索全藏起来。这里带上类名与最内层原因，同时落日志便于排查。
+    // （协程取消不算失败，不会走到这里。）
     fun reportFailure(tag: String, t: Throwable): String {
         android.util.Log.e("AiSheet", "$tag 失败", t)
         com.archive.core.util.CrashHandler.logNonFatal(context, tag, t)
@@ -99,12 +125,26 @@ fun ViewerAiSheetHost(
         if (summaryLoading) return
         summaryLoading = true
         summaryError = null
-        scope.launch {
-            summary = runCatching { summarize(imageUrl) }
-                .onFailure { summaryError = reportFailure("AI 摘要", it) }
-                .getOrNull()
-            summaryLoading = false
+        val job = scope.launch {
+            try {
+                // 取消异常直接抛出，不当作失败文案展示（换图取消时尤其重要）
+                val result = try {
+                    Result.success(summarize(imageUrl))
+                } catch (c: CancellationException) {
+                    throw c
+                } catch (t: Throwable) {
+                    Result.failure(t)
+                }
+                result
+                    .onSuccess { summary = it }
+                    .onFailure { summaryError = reportFailure("AI 摘要", it) }
+            } catch (c: CancellationException) {
+                throw c
+            } finally {
+                summaryLoading = false
+            }
         }
+        summaryJob.value = job
     }
 
     fun send() {
@@ -113,15 +153,28 @@ fun ViewerAiSheetHost(
         asking = true
         askError = null
         val history = turns
-        scope.launch {
-            runCatching { ask(imageUrl, history, text) }
-                .onSuccess {
-                    turns = history + AiTurn(text, it)
-                    question = ""
+        val job = scope.launch {
+            try {
+                val result = try {
+                    Result.success(ask(imageUrl, history, text))
+                } catch (c: CancellationException) {
+                    throw c
+                } catch (t: Throwable) {
+                    Result.failure(t)
                 }
-                .onFailure { askError = reportFailure("图片问答", it) }
-            asking = false
+                result
+                    .onSuccess {
+                        turns = history + AiTurn(text, it)
+                        question = ""
+                    }
+                    .onFailure { askError = reportFailure("图片问答", it) }
+            } catch (c: CancellationException) {
+                throw c
+            } finally {
+                asking = false
+            }
         }
+        askJob.value = job
     }
 
     // 摘要入口：进来就自动分析一次（已生成过则不重复请求）
@@ -134,6 +187,9 @@ fun ViewerAiSheetHost(
     LaunchedEffect(mode, imageUrl) {
         if (mode == AiSheetMode.Ask) runCatching { focus.requestFocus() }
     }
+
+    // 面板没打开：上面所有状态与 effect 仍留在组合里，到这里才不渲染 UI
+    if (mode == null) return
 
     Box(
         Modifier

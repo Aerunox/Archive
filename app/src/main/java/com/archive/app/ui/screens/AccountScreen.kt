@@ -30,7 +30,9 @@ import androidx.lifecycle.viewModelScope
 import androidx.navigation.NavHostController
 import com.archive.core.store.SessionManager
 import com.archive.data.repository.AuthRepository
+import com.archive.data.repository.DownloadCenter
 import com.archive.app.data.SettingsRepository
+import com.archive.app.data.repo.LocalStore
 import com.archive.app.ui.components.CheckMorphIcon
 import com.archive.app.ui.design.AppButton
 import com.archive.app.ui.design.AppDialog
@@ -59,6 +61,8 @@ class AccountViewModel @Inject constructor(
     private val sessionManager: SessionManager,
     private val settingsRepository: SettingsRepository,
     private val postRepository: com.archive.app.data.repo.PostRepository,
+    private val localStore: LocalStore,
+    private val downloadCenter: DownloadCenter,
 ) : ViewModel() {
 
     /** 会话有效性（/account/favorites 探测：200=有效，401=失效）。 */
@@ -66,16 +70,27 @@ class AccountViewModel @Inject constructor(
 
     val sessionState = MutableStateFlow(SessionState.UNKNOWN)
 
-    fun checkSession() {
+    /**
+     * 会话探测代际：登录 / 退出 / Web 导入 / 新一次检测都会自增。
+     * 探测是异步网络请求，旧代际的结果返回时直接丢弃，避免把刚更新过的登录态覆盖回去
+     * （例如退出后旧探测返回 VALID，或登录后登录前发出的探测返回 INVALID）。
+     */
+    private var sessionCheckGen = 0
+
+    fun checkSession(force: Boolean = false) {
         val hasCookie = sessionManager.isLoggedIn() || sessionManager.getSessionCookie().orEmpty().isNotBlank()
         if (!hasCookie) {
+            sessionCheckGen++
             sessionState.value = SessionState.INVALID
             return
         }
-        if (sessionState.value == SessionState.CHECKING) return
+        // 普通点击/初始化时，已有探测在途就不重复发；Web 导入失败后恢复旧 cookie 时需要
+        // 强制重检（旧探测可能是在临时 cookie 期间发出的，不能代表恢复后的会话）。
+        if (!force && sessionState.value == SessionState.CHECKING) return
+        val gen = ++sessionCheckGen
+        sessionState.value = SessionState.CHECKING
         viewModelScope.launch {
-            sessionState.value = SessionState.CHECKING
-            sessionState.value = runCatching { postRepository.accountFavorites("artist") }
+            val result = runCatching { postRepository.accountFavorites("artist") }
                 .fold(
                     onSuccess = { SessionState.VALID },
                     onFailure = { error ->
@@ -87,6 +102,8 @@ class AccountViewModel @Inject constructor(
                         }
                     },
                 )
+            // 过期探测（已有更新的登录/退出/探测）不覆盖当前状态
+            if (gen == sessionCheckGen) sessionState.value = result
         }
     }
 
@@ -134,19 +151,33 @@ class AccountViewModel @Inject constructor(
     }
 
     fun logout() = submit {
+        // 退出前先取消并收尾所有下载任务（暂停标志、临时文件、通知），失败不阻塞退出。
+        runCatching { downloadCenter.cancelAll() }
         authRepository.logout()
             .onSuccess {
-                settingsRepository.setSessionCookie("")
+                // 多账号数据隔离：清掉本机 Room 里的收藏 / 历史，并清空桥接到 settings 的 cookie。
+                // 数据层 logout 也做了同类清理，这里重复执行是幂等的；放在会话状态更新之前，
+                // 保证「已退出登录」出现时本机已不再残留上一个账号的数据。
+                runCatching { localStore.clearFavorites() }
+                runCatching { localStore.clearHistory() }
+                runCatching { settingsRepository.setSessionCookie("") }
+                sessionCheckGen++
+                sessionState.value = SessionState.INVALID
                 _state.value = _state.value.copy(message = "已退出登录", success = false)
             }
             .onFailure { _state.value = _state.value.copy(message = it.message ?: "退出失败") }
     }
 
-    private fun bridgeSession() {
-        sessionManager.getSessionCookie()?.let { cookie ->
-            viewModelScope.launch { settingsRepository.setSessionCookie(cookie) }
-        }
+    /**
+     * 登录成功后的会话桥接：**等 DataStore 里的 session cookie 真正写完**再刷新登录态，
+     * 这样随后发出的请求 / 会话探测读到的是新 cookie，不会出现「已登录但仍是旧会话」。
+     * 同时自增探测代际并直接置 VALID（登录接口刚返回了有效 session），挡掉登录前发出的旧探测结果。
+     */
+    private suspend fun bridgeSession() {
+        sessionManager.getSessionCookie()?.let { cookie -> settingsRepository.setSessionCookie(cookie) }
         refresh()
+        sessionCheckGen++
+        sessionState.value = SessionState.VALID
     }
 
     /**
@@ -177,14 +208,21 @@ class AccountViewModel @Inject constructor(
             val valid = runCatching { postRepository.accountFavorites("artist") }.isSuccess
             if (valid) {
                 sessionManager.saveSession(cookie)
+                // Web 导入成功同样是一次登录：重新调度离线收藏补写队列
+                runCatching { authRepository.schedulePendingFavoriteSync() }
+                    .onFailure { android.util.Log.w("Account", "schedule pending favorite sync failed", it) }
                 _state.value = _state.value.copy(message = "已自动获取登录会话", success = true)
+                refresh()
+                // 这次导入用与登录状态完全相同的探测确认过：直接置 VALID，并挡掉更早的旧探测结果
+                sessionCheckGen++
+                sessionState.value = SessionState.VALID
             } else {
                 // 匿名会话：回退，不要把「有 cookie」当成「已登录」
                 settingsRepository.setSessionCookie(previous)
                 handledWebCookie = null // 允许同一 cookie 在真正登录后重新尝试
+                refresh()
+                checkSession(force = true)
             }
-            refresh()
-            checkSession()
             importingSession = false
         }
     }
@@ -469,5 +507,3 @@ fun AccountScreen(
         )
     }
 }
-
-

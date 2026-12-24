@@ -24,6 +24,30 @@ internal fun budgetOf(level: Int): Int = when (level) {
     else -> 4096
 }
 
+/** 正文/答案至少要留出的输出 token，思考预算不能把 max_tokens 占满。 */
+internal const val MIN_OUTPUT_TOKENS = 512
+
+/** Anthropic 要求 thinking.budget_tokens ≥ 1024；低于这个值只能抬高 max_tokens。 */
+internal const val MIN_THINKING_BUDGET = 1024
+
+/** 一次请求里实际下发的 max_tokens 与思考预算，保证 max_tokens > budget_tokens。 */
+internal data class ReasoningBudget(val maxTokens: Int, val budgetTokens: Int)
+
+/**
+ * 把用户设置的 max_tokens 与思考等级收敛成合法组合：
+ * - 预算不超过 max_tokens - [MIN_OUTPUT_TOKENS]，避免思考把输出上限吃光；
+ * - 预算低于 Anthropic 下限 1024 时，把 max_tokens 抬到 1024 + [MIN_OUTPUT_TOKENS]；
+ * - 未开启深度思考时预算为 0，max_tokens 原样返回。
+ */
+internal fun TranslationSettings.resolveReasoningBudget(): ReasoningBudget {
+    if (!deepThinking) return ReasoningBudget(maxTokens = maxTokens, budgetTokens = 0)
+    val minTotal = MIN_THINKING_BUDGET + MIN_OUTPUT_TOKENS
+    val total = maxOf(maxTokens, minTotal)
+    val budget = minOf(budgetOf(thinkingLevel), total - MIN_OUTPUT_TOKENS)
+        .coerceAtLeast(MIN_THINKING_BUDGET)
+    return ReasoningBudget(maxTokens = total, budgetTokens = budget)
+}
+
 /**
  * 深度思考 / 思考等级 / 联网搜索 → 请求体里的额外字段。
  *
@@ -37,12 +61,15 @@ internal fun budgetOf(level: Int): Int = when (level) {
  * **开关全关时返回空对象**，也就是一个额外字段都不带 —— 这是默认配置能在任何端点上
  * 跑通的前提，请不要改成「总是下发 false」。
  */
-fun TranslationSettings.advancedParams(): JsonObject = buildJsonObject {
+fun TranslationSettings.advancedParams(): JsonObject = advancedParams(budgetOf(thinkingLevel))
+
+/** 带显式思考预算的版本：协议层已按 max_tokens 收敛过预算时传入实际值。 */
+fun TranslationSettings.advancedParams(budgetTokens: Int): JsonObject = buildJsonObject {
     if (deepThinking) {
         put("enable_thinking", true)
         putJsonObject("thinking") { put("type", "enabled") }
         put("reasoning_effort", effortOf(thinkingLevel))
-        put("thinking_budget", budgetOf(thinkingLevel))
+        put("thinking_budget", budgetTokens)
     }
     if (webSearch) {
         put("enable_search", true)

@@ -29,6 +29,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.navigation.NavHostController
 import com.archive.core.model.FavoriteCreator
 import com.archive.core.model.FavoritePost
+import com.archive.core.api.ApiConstants
 import com.archive.data.repository.AuthRepository
 import com.archive.app.data.SettingsRepository
 import com.archive.app.data.remote.UrlProvider
@@ -155,6 +156,12 @@ class FavoritesViewModel @Inject constructor(
         if (!loggedIn.value || accountChanged) {
             posts.value = ListState()
             creators.value = ListState()
+            rawCreators = emptyList()
+            serverOffset = 0
+            // 退出 / 换号：让上一个账号仍在途的帖子、作者请求全部作废（回调按代际丢弃），
+            // 不能等它们返回后再把旧账号的数据写进刚清空的列表。
+            requestGen++
+            creatorRequestGen++
         }
         if (!loggedIn.value) return
         loadPosts(reset = true)
@@ -162,9 +169,17 @@ class FavoritesViewModel @Inject constructor(
     }
 
     /** 请求代际号：reset 会清空列表，在途的 loadMore 回调晚于 reset 时
-     *  若不校验，旧页数据会被 append 进刷新后的空列表；整页重复时还会把
-     *  endReached 误判为 true 提前终止分页。回调时校验代际即可挡掉。 */
+     *  若不校验，旧页数据会被 append 进刷新后的空列表。回调时校验代际即可挡掉。 */
     private var requestGen = 0
+
+    /**
+     * 收藏帖子的**服务端**分页游标（原始行数，不是去重后的条数）。
+     *
+     * 站点每页固定返回 [ApiConstants.PAGE_SIZE] 行，其中可能出现同一帖的多条 faved_seq；
+     * 本地展示会按帖去重，但下一次请求的 `o` 必须按「服务端已消费的原始行数」推进，
+     * 否则会重复取到上一页尾部，甚至整页都是已见条目而提前判定到底。失败时保持原值不动。
+     */
+    private var serverOffset = 0
 
     fun loadPosts(reset: Boolean) {
         val current = posts.value
@@ -181,7 +196,7 @@ class FavoritesViewModel @Inject constructor(
         }
         viewModelScope.launch {
             authRepository.syncFavoritePosts(
-                offset = if (reset) null else current.items.size,
+                offset = if (reset) null else serverOffset,
                 forceRefresh = reset,
             ).onSuccess { page ->
                 // 已被更新的请求取代（如 loadMore 在途时来了 reset），丢弃本次结果
@@ -200,12 +215,14 @@ class FavoritesViewModel @Inject constructor(
                     existing.mapTo(HashSet(existing.size)) { it.identityKey() }
                 }
                 val fresh = page.filter { seen.add(it.identityKey()) }
+                // 分页游标按原始页长度推进；到底只由「返回不足一页」判断。
+                // 整页都是重复条目只代表本地没有新帖可展示，不代表服务端没有下一页。
+                serverOffset = if (reset) page.size else serverOffset + page.size
                 posts.value = posts.value.copy(
                     items = if (reset) fresh else existing + fresh,
                     loading = false,
                     loadingMore = false,
-                    // 空页，或整页都是已见过的重复 = 已到底
-                    endReached = fresh.isEmpty(),
+                    endReached = page.size < ApiConstants.PAGE_SIZE,
                     error = null,
                 )
             }.onFailure { error ->
@@ -219,17 +236,33 @@ class FavoritesViewModel @Inject constructor(
         }
     }
 
+    /** 作者列表请求代际：换号 / 退出 / 新一次加载都会自增，旧账号的响应到达时被丢弃。 */
+    private var creatorRequestGen = 0
+
     fun loadCreators() {
         val current = creators.value
-        if (current.loading) return
+        val gen = ++creatorRequestGen
+        // 登录态是这次请求是否还有意义的前提：已退出就清空并作废在途请求。
+        val loggedInNow = authRepository.isLoggedIn()
+        loggedIn.value = loggedInNow
+        if (!loggedInNow) {
+            rawCreators = emptyList()
+            creators.value = ListState()
+            return
+        }
+        // 不再用 `current.loading` 早退：账号切换 / 重进页面时旧请求可能仍在途，
+        // 若直接 return 会连新账号的请求都不发；这里强制发新请求并以代际淘汰旧的。
+        creators.value = current.copy(loading = true, error = null)
         viewModelScope.launch {
-            creators.value = current.copy(loading = true, error = null)
             authRepository.syncFavoriteCreators(forceRefresh = true)
                 .onSuccess { list ->
+                    // 过期请求（更新的加载 / 换号 / 退出）或已退出登录：结果一律丢弃
+                    if (gen != creatorRequestGen || !authRepository.isLoggedIn()) return@onSuccess
                     rawCreators = list
                     creators.value = ListState(items = sortCreators(list, creatorSortMode.value))
                 }
                 .onFailure { error ->
+                    if (gen != creatorRequestGen || !authRepository.isLoggedIn()) return@onFailure
                     // 失败**不清空已有列表**（错误行内联在列表末尾展示）：
                     // 下拉重试时内容保持可见，与 posts 的失败路径一致
                     creators.value = creators.value.copy(
@@ -278,10 +311,13 @@ class FavoritesViewModel @Inject constructor(
         viewModelScope.launch {
             authRepository.removeCreatorFromFavorites(creator.service, creator.id)
                 .onSuccess {
+                    // 同步更新「原始顺序」的数据源，否则 setCreatorSort 会用旧 rawCreators
+                    // 重排，把刚取消的作者复活。之后统一按当前排序方式重建展示列表。
+                    rawCreators = rawCreators.filterNot {
+                        it.id == creator.id && it.service == creator.service
+                    }
                     creators.value = creators.value.copy(
-                        items = creators.value.items.filterNot {
-                            it.id == creator.id && it.service == creator.service
-                        },
+                        items = sortCreators(rawCreators, creatorSortMode.value),
                     )
                 }
                 .onFailure { creators.value = creators.value.copy(error = it.message ?: "取消收藏失败") }

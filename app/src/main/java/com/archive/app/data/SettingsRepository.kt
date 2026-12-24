@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -43,6 +44,60 @@ data class AppSettings(
     val flagSecure: Boolean = false,
     val ageConfirmed: Boolean = false,
 )
+
+/**
+ * Base URL 规范化的纯函数版本（无 Android 依赖，便于单测）：
+ * - 显式 `http(s)://` 保留 scheme/host/port/path（`http://nas:5000` 不再被升级成 https）；
+ * - 无 scheme 的 `host[:port][/path]` 整体保留，只补 `https://`；
+ * - 纠正伪 scheme（`httoz://pawchive.pw`）与少斜杠（`http:/pawchive.pw`）；
+ * - 最后用 OkHttp `toHttpUrlOrNull()` 校验，非法返回 ""。
+ */
+internal fun normalizeBaseUrlValue(value: String): String {
+    val trimmed = value.trim().trimEnd('/')
+    if (trimmed.isEmpty()) return ""
+    // 只有 scheme 没有主机（http://、https:）不能把 "http:" 当成主机名补成 https://http:
+    if (trimmed.equals("http:", ignoreCase = true) || trimmed.equals("https:", ignoreCase = true)) return ""
+
+    // 1) 显式 http(s)://：保留用户写的 scheme（http 不升级成 https）与 host/port/path。
+    val explicit = Regex("^(?i)(https?)://(.+)$").find(trimmed)
+    if (explicit != null) {
+        val scheme = explicit.groupValues[1].lowercase()
+        // rest 前多写的斜杠（http:///host）一并修掉
+        val rest = explicit.groupValues[2].trimStart('/')
+        return validBaseUrl("$scheme://$rest")
+    }
+    // 1b) http(s) 少写一个斜杠（http:/pawchive.pw）：按 https 规范补全（旧实现会得到 https:///）。
+    val oneSlash = Regex("^(?i)https?:/{1,2}(.+)$").find(trimmed)
+    if (oneSlash != null) {
+        val rest = oneSlash.groupValues[1].trimStart('/')
+        return validBaseUrl("https://$rest")
+    }
+
+    // 2) 伪 scheme 纠正。只有冒号前缀符合 scheme 语法（不含点，故 host:port 不会进这里）才判断；
+    //    冒号后是数字（如 localhost:8080、nas:5000）则是端口，不剥。
+    val schemeLike = Regex("^(?i)([a-z][a-z0-9+-]*):(//)?(.*)$").matchEntire(trimmed)
+    if (schemeLike != null) {
+        val after = schemeLike.groupValues[3].trimStart('/')
+        val hadSlashes = schemeLike.groupValues[2].isNotEmpty()
+        val isPort = after.isNotEmpty() && after[0].isDigit()
+        val looksLikeHost = after.contains('.') ||
+            after.startsWith("localhost", ignoreCase = true)
+        if (!isPort && (hadSlashes || looksLikeHost)) {
+            // httoz://pawchive.pw、httoz:pawchive.pw、http:pawchive.pw、ftp://pawchive.pw
+            return validBaseUrl("https://$after")
+        }
+    }
+
+    // 3) 无 scheme 的 host[:port][/path]（含 IP:port、pawchive.pw:8443/x.y）：整体保留，只补 https://。
+    //    「//host」（协议相对）去掉开头的斜杠。
+    val hostPath = trimmed.trimStart('/')
+    if (hostPath.isEmpty()) return ""
+    return validBaseUrl("https://$hostPath")
+}
+
+/** 校验候选 Base URL；非法返回 ""（不再让无 scheme/坏端口的地址流到 OkHttp/Coil 抛异常）。 */
+private fun validBaseUrl(candidate: String): String =
+    if (candidate.toHttpUrlOrNull() != null) candidate else ""
 
 @Singleton
 class SettingsRepository @Inject constructor(@ApplicationContext private val context: Context) {
@@ -141,29 +196,17 @@ class SettingsRepository @Inject constructor(@ApplicationContext private val con
      * 规范化 Base URL：自动补 https:// 前缀、去尾部斜杠。
      * 手输「pawchive.pw」「pawchive.pw/」都能得到合法 URL；
      * 没有这步，Coil/OkHttp 拿到无 scheme 的地址会抛 IllegalArgumentException 闪退。
+     *
+     * 规则：
+     * - 显式 `http(s)://`（含单标签 host、`nas:5000`、`IP:port`、带路径）**原样保留**，
+     *   不再按「host 是否含点」改写 scheme；
+     * - 无 scheme 的 `host[:port][/path]` 整体保留，只补 `https://`；`host:port` 的冒号后是端口，
+     *   不会被当成伪 scheme 剥掉；
+     * - 仅纠正真正的伪 scheme / 少斜杠：`httoz://pawchive.pw`、`httoz:pawchive.pw`、
+     *   `http:/pawchive.pw` → `https://pawchive.pw`；
+     * - 最后用 OkHttp 的 `toHttpUrlOrNull()` 校验，非法返回 ""。
      */
-    fun normalizeBaseUrl(value: String): String {
-        val trimmed = value.trim().trimEnd('/')
-        if (trimmed.isEmpty()) return ""
-        // 已带 http(s) scheme：校验后面是合法 host（防止「httoz://pawchive.pw」这种
-        // 误输入的伪 scheme 混进来——OkHttp/Coil 解析到它直接抛异常闪退）。
-        val schemeMatch = Regex("^(?i)(https?://)(.+)$").find(trimmed)
-        if (schemeMatch != null) {
-            val scheme = schemeMatch.groupValues[1].lowercase()
-            val rest = schemeMatch.groupValues[2]
-            // host 部分：取第一个 / 之前，要求含点号或为 localhost
-            val host = rest.substringBefore('/').substringBefore(':')
-            return if (host.contains('.') || host == "localhost") {
-                scheme + rest
-            } else {
-                "https://$rest"
-            }
-        }
-        // 无 scheme：可能是「httoz:pawchive.pw」这种伪 scheme，先剥掉 xxx: 前缀
-        val cleaned = trimmed.replace(Regex("^(?i)[a-z0-9+.-]+:{1,2}(?://)?"), "").trim()
-        val candidate = if (cleaned.contains('.') ) cleaned else trimmed
-        return "https://$candidate"
-    }
+    fun normalizeBaseUrl(value: String): String = normalizeBaseUrlValue(value)
 
     suspend fun setSessionCookie(value: String) {
         val trimmed = value.trim()

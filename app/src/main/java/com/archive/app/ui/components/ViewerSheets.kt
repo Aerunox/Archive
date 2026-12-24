@@ -21,7 +21,10 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -36,6 +39,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import com.archive.app.ui.design.AppSpinner
 import com.archive.app.ui.design.AppText
@@ -75,10 +80,29 @@ fun ViewerImageSheetHost(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var showOcr by remember { mutableStateOf(false) }
-    var ocrLoading by remember { mutableStateOf(false) }
-    var ocrError by remember { mutableStateOf<String?>(null) }
-    var ocrLines by remember { mutableStateOf<List<String>>(emptyList()) }
+    // OCR 状态按图片记忆：换图即重置，上一张图的结果 / 错误 / loading 不会带过来
+    var showOcr by remember(imageUrl) { mutableStateOf(false) }
+    var ocrLoading by remember(imageUrl) { mutableStateOf(false) }
+    var ocrError by remember(imageUrl) { mutableStateOf<String?>(null) }
+    var ocrLines by remember(imageUrl) { mutableStateOf<List<String>>(emptyList()) }
+    // 在途识别任务与代际（不随 imageUrl 重建，换图时才能取消「上一张图」的任务）。
+    // 每次开始 / 取消都自增 ocrGen 并替换 ocrJob；异步写回前校验自己仍是当前代际，
+    // 旧图 / 已被取消的任务即使晚到也绝不会写入当前图的状态。
+    val ocrJob = remember { mutableStateOf<Job?>(null) }
+    val ocrGen = remember { mutableIntStateOf(0) }
+
+    fun cancelOcr() {
+        ocrGen.intValue++
+        ocrJob.value?.cancel()
+        ocrJob.value = null
+    }
+
+    // 换图（以及首次进入组合）时取消上一张图仍在进行的识别
+    LaunchedEffect(imageUrl) { cancelOcr() }
+    // 离开图片页（切到视频 / 关闭查看器）时宿主离开组合，一并取消在途识别
+    DisposableEffect(Unit) {
+        onDispose { cancelOcr() }
+    }
     // AI 面板：摘要 / 问答两个入口共用；换图自动收起，免得看到上一张图的分析结果
     var aiMode by remember(imageUrl) { mutableStateOf<AiSheetMode?>(null) }
 
@@ -101,33 +125,54 @@ fun ViewerImageSheetHost(
             },
             ViewerSheetAction("提取文字", LucideIcons.tasks) {
                 onDismiss()
+                // 重新识别：先取消上一次仍在进行的识别（若有）
+                cancelOcr()
                 showOcr = true
                 ocrLoading = true
                 ocrError = null
                 ocrLines = emptyList()
-                scope.launch {
+                val gen = ++ocrGen.intValue
+                val startedFor = imageUrl
+                val job = scope.launch {
                     try {
-                        ocrLines = try {
-                            recognize(imageUrl)
+                        val recognized = try {
+                            recognize(startedFor)
+                        } catch (c: CancellationException) {
+                            throw c
                         } catch (t: Throwable) {
                             // 原图拿不到（preview_only 的帖子未登录只有预览图）→ 退用预览图
                             if (previewUrl.isBlank()) throw t
-                            recognize(previewUrl)
+                            try {
+                                recognize(previewUrl)
+                            } catch (c: CancellationException) {
+                                throw c
+                            }
                         }.filter { line -> line.isNotBlank() }
+                        // 只有仍是当前代际（没被关闭 / 重新识别 / 换图取消）才允许写回
+                        if (gen == ocrGen.intValue) {
+                            ocrLines = recognized
+                            ocrLoading = false
+                        }
+                    } catch (c: CancellationException) {
+                        // 取消不是识别失败：不写错误文案，也不再改 loading（由取消方负责界面状态）
+                        throw c
                     } catch (t: Throwable) {
-                        // Error 也要落日志：ART 的 StackOverflowError 只带一句 `stack size …KB`，
-                        // 光看界面完全不知道问题出在哪
-                        android.util.Log.e("Ocr", "文字识别失败", t)
-                        com.archive.core.util.CrashHandler.logNonFatal(context, "OCR", t)
-                        ocrError = when (t) {
-                            is OutOfMemoryError -> "内存不足，换张小一点的图再试"
-                            is StackOverflowError -> "识别时栈溢出（已记录日志）"
-                            is java.io.IOException -> "图片下载失败，请检查网络后重试"
-                            else -> t.message ?: "识别失败"
+                        if (gen == ocrGen.intValue) {
+                            // Error 也要落日志：ART 的 StackOverflowError 只带一句 `stack size …KB`，
+                            // 光看界面完全不知道问题出在哪
+                            android.util.Log.e("Ocr", "文字识别失败", t)
+                            com.archive.core.util.CrashHandler.logNonFatal(context, "OCR", t)
+                            ocrError = when (t) {
+                                is OutOfMemoryError -> "内存不足，换张小一点的图再试"
+                                is StackOverflowError -> "识别时栈溢出（已记录日志）"
+                                is java.io.IOException -> "图片下载失败，请检查网络后重试"
+                                else -> t.message ?: "识别失败"
+                            }
+                            ocrLoading = false
                         }
                     }
-                    ocrLoading = false
                 }
+                ocrJob.value = job
             },
             ViewerSheetAction("分享", LucideIcons.externalLink) {
                 onDismiss()
@@ -142,7 +187,12 @@ fun ViewerImageSheetHost(
         loading = ocrLoading,
         error = ocrError,
         lines = ocrLines,
-        onDismiss = { showOcr = false },
+        onDismiss = {
+            // 关闭面板 = 放弃这次识别：取消在途任务并清掉 loading，旧结果不会再写回
+            showOcr = false
+            cancelOcr()
+            ocrLoading = false
+        },
         onCopyAll = { copyToClipboard(context, "识别出的文字", text) },
         onShare = { shareText(context, text) },
     )
@@ -156,6 +206,9 @@ fun ViewerImageSheetHost(
         summarize = { url ->
             try {
                 summarize(url)
+            } catch (c: CancellationException) {
+                // 换图取消时不能把取消当失败去重试预览图
+                throw c
             } catch (t: Throwable) {
                 if (previewUrl.isBlank()) throw t
                 summarize(previewUrl)
@@ -164,6 +217,8 @@ fun ViewerImageSheetHost(
         ask = { url, turns, question ->
             try {
                 ask(url, turns, question)
+            } catch (c: CancellationException) {
+                throw c
             } catch (t: Throwable) {
                 if (previewUrl.isBlank()) throw t
                 ask(previewUrl, turns, question)

@@ -93,9 +93,14 @@ object HtmlParser {
     }
 
     private fun attrOf(tag: String, name: String): String? {
-        val re = Regex("(?i)$name\\s*=\\s*\"([^\"]*)\"")
-        val m = re.find(tag) ?: Regex("(?i)$name\\s*=\\s*'([^']*)'").find(tag)
-        return m?.groupValues?.get(1)?.takeIf { it.isNotBlank() }
+        // 属性名必须位于标签起点或空白之后：否则 `data-src` / `data-href` 会被当成 src / href。
+        val prefix = "(?i)(?:^|\\s)" + Regex.escape(name) + "\\s*=\\s*"
+        val raw = Regex(prefix + "\"([^\"]*)\"").find(tag)?.groupValues?.get(1)
+            ?: Regex(prefix + "'([^']*)'").find(tag)?.groupValues?.get(1)
+            ?: return null
+        // 属性值里的字符引用要解码（href="...?a=1&amp;b=2" → "...?a=1&b=2"），
+        // 否则链接打开时会带上字面量 &amp;，参数名变成 amp;xxx。
+        return decodeEntities(raw).trim().takeIf { it.isNotBlank() }
     }
 
     /**
@@ -140,9 +145,12 @@ object HtmlParser {
         val withoutBlocks = html
             .replace(Regex("""(?is)<(script|style)[^>]*>.*?</\s*\1\s*>"""), " ")
             .replace(Regex("""(?is)<!--.*?-->"""), " ")
-            .replace(Regex("""(?i)<br\s*/?>"""), " ")
-            .replace(Regex("""(?i)</(p|div|blockquote|li|h[1-6])\s*>"""), " ")
-            .replace(Regex("<[^>]*>"), " ")
+            .replace(Regex("""(?i)<(?:br|hr)\s*/?>"""), " ")
+            .replace(Regex("""(?i)<(p|div|blockquote|li|h[1-6]|tr|td|th|pre|figcaption)(?:\s[^>]*)?>"""), " ")
+            .replace(Regex("""(?i)</(p|div|blockquote|li|h[1-6]|tr|td|th|pre|figcaption)\s*>"""), " ")
+            // 行内标签（b/i/strong/em/u/a/span…）直接删除，不能变空格：
+            // `Hello <b>world</b>!` 应得 "Hello world!" 而不是 "Hello world !"。
+            .replace(Regex("<[^>]*>"), "")
         return decodeEntities(withoutBlocks)
             .replace(Regex("""\s+"""), " ")
             .trim()

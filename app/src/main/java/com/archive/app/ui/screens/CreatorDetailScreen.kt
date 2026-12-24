@@ -259,12 +259,28 @@ class CreatorDetailViewModel @Inject constructor(
         loadAll()
     }
 
+    /** 作者资料请求代际：loadAll 可能重入（返回本页自动刷新），旧请求的失败不能盖掉新请求的成功。 */
+    private var profileLoadGen = 0
+
     /** 加载/刷新作者资料、公告、标签、关联账号与订阅状态（从二级页面返回时会再次调用）。 */
     fun loadAll() {
+        val profileGen = ++profileLoadGen
+        // 重新加载即清掉上一次的错误文案：成功后不会残留「加载作者资料失败」，
+        // 本次若再失败会在回调里重新写入。
+        profileError.value = null
         viewModelScope.launch {
             runCatching { postRepository.profile(service, creatorId) }
-                .onSuccess { profile.value = it }
-                .onFailure { profileError.value = it.message ?: "加载作者资料失败" }
+                .onSuccess {
+                    if (profileGen == profileLoadGen) {
+                        profile.value = it
+                        profileError.value = null
+                    }
+                }
+                .onFailure {
+                    if (profileGen == profileLoadGen) {
+                        profileError.value = it.message ?: "加载作者资料失败"
+                    }
+                }
         }
         viewModelScope.launch {
             announcements.value = runCatching {
