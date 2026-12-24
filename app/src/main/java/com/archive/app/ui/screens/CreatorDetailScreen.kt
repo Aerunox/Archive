@@ -464,11 +464,22 @@ fun CreatorDetailScreen(
     val sortedPosts by viewModel.sortedPosts.collectAsStateWithLifecycle()
     val sortMode by viewModel.sortMode.collectAsStateWithLifecycle()
     var topTab by rememberSaveable { mutableIntStateOf(0) }
+    // 帖子流的滚动与视图状态提升到本层：进入刷新要按「是否停留在顶部」判定
+    val postsListState = rememberLazyListState()
+    val postsGridState = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
+    var postsIsGrid by rememberSaveable { mutableStateOf(false) }
 
-    // 每次进入本页（含从帖子详情返回）自动刷新资料与帖子流
+    // 每次进入本页（含从帖子详情返回）自动刷新资料；帖子流**只有停留在顶部才刷新**：
+    // 无占位分页整页重载后只呈现第一页，深处看完作品返回会把阅读位置打回开头；
+    // 深处返回保持已加载内容与位置不动
     EnterRefreshEffect(active = true) {
         viewModel.loadAll()
-        items.refresh()
+        val atTop = if (postsIsGrid) {
+            postsGridState.firstVisibleItemIndex == 0
+        } else {
+            postsListState.firstVisibleItemIndex == 0
+        }
+        if (atTop) items.refresh()
     }
 
     AppScaffold(
@@ -549,6 +560,10 @@ fun CreatorDetailScreen(
                         tags = tags,
                         bottomPadding = padding.calculateBottomPadding(),
                         navController = navController,
+                        listState = postsListState,
+                        gridState = postsGridState,
+                        isGrid = postsIsGrid,
+                        onToggleGrid = { postsIsGrid = !postsIsGrid },
                     )
                     1 -> AnnouncementsPane(
                         announcements = announcements,
@@ -610,11 +625,13 @@ private fun PostsPane(
     tags: List<CreatorTag>,
     bottomPadding: androidx.compose.ui.unit.Dp,
     navController: NavHostController,
+    listState: androidx.compose.foundation.lazy.LazyListState,
+    gridState: androidx.compose.foundation.lazy.grid.LazyGridState,
+    isGrid: Boolean,
+    onToggleGrid: () -> Unit,
 ) {
     // 回到顶部：与主页同一套组件与判定（滚过若干条目后右下角浮出，点击滚回顶部）。
     // 顺带在回到顶部时让底部导航栏重新出现——与主页的 onReachTop 行为一致。
-    val listState = rememberLazyListState()
-    val gridState = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
     val bottomBarState = LocalBottomBarScrollState.current
     val scrollToTop = rememberListScrollToTopState(
         state = listState,
@@ -627,8 +644,6 @@ private fun PostsPane(
     )
     // 多选模式：本页与多选无关的控件（搜索、排序、筛选标签）一律让位
     val selectionScoped = isPostSelectionActive()
-    // 视图切换：列表 / Kemono 式两列缩略图网格（快速筛作品）；按页记忆
-    var isGrid by rememberSaveable { mutableStateOf(false) }
     Column(Modifier.fillMaxSize()) {
         val keyboard = LocalSoftwareKeyboardController.current
         AnimatedVisibility(visible = !selectionScoped) {
@@ -649,7 +664,7 @@ private fun PostsPane(
                     modifier = Modifier.weight(1f),
                 )
                 // 视图切换（列表 / 两列网格），与首页同一套图标约定
-                androidx.compose.material3.IconButton(onClick = { isGrid = !isGrid }) {
+                androidx.compose.material3.IconButton(onClick = onToggleGrid) {
                     androidx.compose.material3.Icon(
                         imageVector = if (isGrid) LucideIcons.listView else LucideIcons.gridView,
                         contentDescription = if (isGrid) "切换为列表视图" else "切换为网格视图",

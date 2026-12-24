@@ -212,8 +212,6 @@ fun HomeScreen(
     val sortedSearch by viewModel.sortedSearchResults.collectAsStateWithLifecycle()
     val sortMode by viewModel.sortMode.collectAsStateWithLifecycle()
 
-    // 每次进入（切回本标签 / 从帖子详情返回）自动刷新
-    EnterRefreshEffect { items.refresh() }
     val query by viewModel.currentQuery.collectAsStateWithLifecycle()
     val menuController = LocalAppMenuController.current
 
@@ -225,7 +223,14 @@ fun HomeScreen(
     // 状态取自根组件，退出多选即自动恢复。
     val selectionScoped = isPostSelectionActive()
 
+    // 回到顶部 / 返回刷新判定都要用滚动状态，先于 EnterRefreshEffect 声明
     val gridState = rememberLazyGridState()
+    // 每次进入（切回本标签 / 从帖子详情返回）自动刷新。**仅当停留在列表顶部时才刷新**：
+    // 无占位分页整页重载后只呈现第一页，深处看完作品返回会把阅读位置打回开头，非常打断阅读；
+    // 深处返回保持已加载内容与位置不动，想看新内容回到顶部再进或用下拉刷新。
+    EnterRefreshEffect {
+        if (gridState.firstVisibleItemIndex == 0) items.refresh()
+    }
     val bottomBarState = LocalBottomBarScrollState.current
         ?: rememberAppBottomBarScrollState()
     val scrollToTop = rememberGridScrollToTopState(gridState, onReachTop = { bottomBarState?.show() })
@@ -345,7 +350,8 @@ fun HomeScreen(
                 } else {
                     AppPullToRefresh(
                         isRefreshing = items.loadState.refresh is LoadState.Loading,
-                        onRefresh = { items.retry() },
+                        // 此前调用 retry()：上次加载成功时它是空操作，下拉刷新形同虚设
+                        onRefresh = { items.refresh() },
                         modifier = Modifier.weight(1f),
                     ) {
                         PostsGridOrList(

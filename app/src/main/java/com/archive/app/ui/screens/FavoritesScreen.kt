@@ -145,7 +145,14 @@ class FavoritesViewModel @Inject constructor(
         refreshAll()
     }
 
-    fun refreshAll() {
+    /**
+     * 进入页面 / 下拉时的刷新入口。
+     *
+     * [refreshPosts] = 是否重置帖子流。同账号从帖子详情深处返回时传 false：
+     * 重置会把已加载的多页内容缩回第一页（无占位分页），阅读位置被打回开头；
+     * 换号/退出后列表刚清空，必须整页重置，不受该开关影响。
+     */
+    fun refreshAll(refreshPosts: Boolean = true) {
         loggedIn.value = authRepository.isLoggedIn()
         val newUser = authRepository.getUsername()
         // 只有换了账号（或退出登录）才清空：上一个账号的收藏不能在刷新期间继续展示。
@@ -164,8 +171,14 @@ class FavoritesViewModel @Inject constructor(
             creatorRequestGen++
         }
         if (!loggedIn.value) return
-        loadPosts(reset = true)
+        if (accountChanged) {
+            // 换号 / 退出后的首次加载：列表已清空，必须整页重置
+            loadPosts(reset = true)
+            loadCreators()
+            return
+        }
         loadCreators()
+        if (refreshPosts) loadPosts(reset = true)
     }
 
     /** 请求代际号：reset 会清空列表，在途的 loadMore 回调晚于 reset 时
@@ -379,13 +392,17 @@ fun FavoritesScreen(
         }
     }
 
-    // 每次进入自动刷新账号收藏
-    EnterRefreshEffect { viewModel.refreshAll() }
+    val postsListState = rememberLazyListState()
+    val creatorsListState = rememberLazyListState()
+    // 每次进入自动刷新账号收藏。**帖子流只有停留在顶部才重置**：重置后只保留
+    // 第一页，深处看完作品返回会把阅读位置打回开头；深处返回保持原样，
+    // 想看最新收藏回到顶部重进或下拉刷新。作者列表为全量刷新（key 稳定不丢位置）。
+    EnterRefreshEffect {
+        viewModel.refreshAll(refreshPosts = postsListState.firstVisibleItemIndex == 0)
+    }
 
     // 多选模式：与多选无关的排序控件让位（退出多选自动恢复）
     val selectionScoped = isPostSelectionActive()
-    val postsListState = rememberLazyListState()
-    val creatorsListState = rememberLazyListState()
     val bottomBarState = LocalBottomBarScrollState.current
         ?: rememberAppBottomBarScrollState()
     val postsScrollToTop = rememberListScrollToTopState(postsListState, onReachTop = { bottomBarState?.show() })
