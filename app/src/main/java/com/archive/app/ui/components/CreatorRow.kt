@@ -1,5 +1,7 @@
 package com.archive.app.ui.components
 
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.padding
@@ -25,7 +27,11 @@ import com.archive.app.ui.theme.LocalPurrColors
  * @param end 额外的行尾内容（显示在箭头之前）。
  * @param trailingLabel 非 null 时用它替代右侧箭头，渲染成主题色文字按钮（如「查看」）——
  *   适用于行点击是「跳转查看」语义的场景，避免「展开」箭头造成误导。
+ * @param onLongClick 非 null 时用「点击 + 长按」接管整行手势（点击走 [onClick]、
+ *   长按走 [onLongClick]，如发现页的展开详情）；此时底层列表组件不再自带点击，
+ *   由这里的组合手势统一处理。
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun CreatorRow(
     name: String,
@@ -40,8 +46,19 @@ fun CreatorRow(
     trailingLabel: String? = null,
     end: (@Composable RowScope.() -> Unit)? = null,
     onClick: (() -> Unit)? = null,
+    onLongClick: (() -> Unit)? = null,
 ) {
     val colors = LocalPurrColors.current
+    // 需要长按时改由组合手势接管整行（点击 + 长按），底层列表组件不再自带点击，
+    // 避免「内层消费单击、外层收不到长按」的分层冲突。
+    val rowModifier = if (onLongClick != null) {
+        modifier.combinedClickable(
+            onClick = { onClick?.invoke() },
+            onLongClick = onLongClick,
+        )
+    } else {
+        modifier
+    }
     AppListItem(
         title = name,
         summary = buildString {
@@ -50,7 +67,7 @@ fun CreatorRow(
             updatedText?.let { append(" · 更新 ").append(it) }
             extraSuffix?.let { append(" · ").append(it) }
         },
-        modifier = modifier,
+        modifier = rowModifier,
         start = {
             // CreatorAvatar：头像固定不模糊（之前这里直接用了 ThumbImage，
             // 于是「模糊缩略图」开关会把整个列表的作者头像一起糊掉）
@@ -85,7 +102,7 @@ fun CreatorRow(
                 )
             }
         },
-        onClick = onClick,
+        onClick = if (onLongClick != null) null else onClick,
     )
 }
 

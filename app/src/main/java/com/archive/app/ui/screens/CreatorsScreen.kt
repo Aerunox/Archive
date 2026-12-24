@@ -550,11 +550,19 @@ fun CreatorsScreen(
                                         updatedText = Fmt.relative(creator.updated),
                                         extraSuffix = if (!creator.everImported) "未导入" else null,
                                         chevronRotation = chevronRotation,
+                                        // 一步直达：点击作者行直接进作者主页；
+                                        // ID / 收藏数等详情改为长按行展开，不再挡在中间
                                         onClick = {
+                                            navController.navigate(
+                                                Routes.creator(creator.service, creator.id),
+                                            )
+                                        },
+                                        onLongClick = {
                                             expandedCreatorKey = if (expanded) null else itemKey
                                         },
                                     )
-                                    // 原地展开详情：列表下移，无页面跳转（requirement 7）
+                                    // 长按展开详情：ID / 收藏数 / 索引与「查看主页」入口
+                                    //（点按已直达主页，这里保留给需要核对信息的场景）
                                     AnimatedVisibility(
                                         visible = expanded,
                                         enter = expandVertically() + fadeIn(),
