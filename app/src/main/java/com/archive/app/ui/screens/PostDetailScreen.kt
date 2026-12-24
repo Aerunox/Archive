@@ -686,20 +686,9 @@ private fun DetailContent(
     //   「复制本页文字」（copyAllText，不依赖组合状态，未滚到的评论也会带上）。
     SelectionContainer {
         Box(Modifier.fillMaxSize()) {
-            // 相邻篇占位：跟随手势从侧面滑入（相邻篇内容还未加载，先给「加载中」）
-            if (swipeSide != 0 && swipeNeighborFor(swipeSide) != null) {
-                Box(
-                    Modifier
-                        .fillMaxSize()
-                        .graphicsLayer {
-                            translationX = swipeOffset.value - swipeSide * size.width
-                        }
-                        .background(colors.background),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    AppLoading()
-                }
-            }
+            // 滑动时只让当前页跟随手指平移：另一侧露出的是页面本身的底色。
+            // 不渲染独立的「加载中」过渡页——相邻篇内容未加载，占位页在深色主题下
+            // 底色偏浅，看起来就像中间多出一页空白；提交后新屏以加载态直接盖上来。
             LazyColumn(
                 Modifier
                     .fillMaxSize()
