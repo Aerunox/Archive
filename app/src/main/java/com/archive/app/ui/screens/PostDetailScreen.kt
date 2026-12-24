@@ -86,11 +86,17 @@ import com.archive.app.ui.design.AppDivider
 import com.archive.app.ui.LocalAppSettings
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import kotlin.math.abs
 import com.archive.app.ui.components.ImageAction
 import com.archive.app.ui.components.ImageActionsDialog
 import com.archive.app.ui.design.AppScaffold
@@ -543,16 +549,27 @@ private fun DetailContent(
         thumbPath = post.file?.path ?: post.attachments.firstOrNull()?.path,
     )
 
-    // ── 左右滑动切换上一篇 / 下一篇 ──
-    // 手指从右往左滑（向左）→ 下一篇；从左往右滑 → 上一篇。拖动距离超过阈值才触发，
-    // 屏幕左右边缘约 24dp 内开始的滑动让给系统返回手势。正文文字的短滑动不会被
+    // ── 左右滑动切换上一篇 / 下一篇（跟手过渡动画）──
+    // 手指从右往左滑（向左）→ 下一篇；从左往右滑 → 上一篇。拖动时当前页实时跟随手指
+    // 平移，相邻篇一侧同步滑入「加载中」占位；松手超过阈值就滑出完成切换（随后打开
+    // 相邻篇），不足则弹回原位。该方向没有相邻篇时橡皮筋阻尼跟随、不显示占位。
+    // 屏幕左右边缘约 24dp 内开始的滑动让给系统返回手势；正文文字的短滑动不会被
     // SelectionContainer 拦截（它只消费长按选区后的拖动），点击/长按手势也不受影响。
+    val swipeOffset = remember { Animatable(0f) }
     var swipeTotalDragX by remember { mutableStateOf(0f) }
+    var swipeSide by remember { mutableStateOf(0) } // -1 = 下一篇方向，1 = 上一篇方向，0 = 未定
     var swipeStartInEdgeZone by remember { mutableStateOf(false) }
+    var swipeSettling by remember { mutableStateOf(false) }
     var contentWidthPx by remember { mutableStateOf(0) }
     val swipeThresholdPx = with(LocalDensity.current) { 110.dp.toPx() }
     val swipeEdgeZonePx = with(LocalDensity.current) { 24.dp.toPx() }
+    val swipeSpringSpec = spring<Float>(
+        dampingRatio = Spring.DampingRatioNoBouncy,
+        stiffness = Spring.StiffnessMedium,
+    )
     val hapticFeedback = LocalHapticFeedback.current
+
+    fun swipeNeighborFor(side: Int): String? = if (side < 0) post.next else post.prev
 
     fun share() {
         val link = settings.baseUrl.trimEnd('/') + "/" + post.service + "/user/" +
@@ -599,42 +616,98 @@ private fun DetailContent(
     // - 懒加载列表里尚未组合的项不参与「全选」（Compose 的已知边界），要整页文字用操作行的
     //   「复制本页文字」（copyAllText，不依赖组合状态，未滚到的评论也会带上）。
     SelectionContainer {
-        LazyColumn(
-            Modifier
-                .fillMaxSize()
-                .onSizeChanged { contentWidthPx = it.width }
-                .pointerInput(post.postId, post.prev, post.next, swipeThresholdPx, swipeEdgeZonePx) {
-                    detectHorizontalDragGestures(
-                        onDragStart = { start ->
-                            swipeStartInEdgeZone = contentWidthPx > 0 &&
-                                (start.x < swipeEdgeZonePx || start.x > contentWidthPx - swipeEdgeZonePx)
-                            swipeTotalDragX = 0f
-                        },
-                        onHorizontalDrag = { _, dragAmount -> swipeTotalDragX += dragAmount },
-                        onDragEnd = {
-                            when {
-                                !swipeStartInEdgeZone &&
-                                    swipeTotalDragX <= -swipeThresholdPx &&
-                                    post.next != null -> {
-                                    // 从右往左滑 → 下一篇
-                                    hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    onOpenPost(post.next)
+        Box(Modifier.fillMaxSize()) {
+            // 相邻篇占位：跟随手势从侧面滑入（相邻篇内容还未加载，先给「加载中」）
+            if (swipeSide != 0 && swipeNeighborFor(swipeSide) != null) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            translationX = swipeOffset.value - swipeSide * size.width
+                        }
+                        .background(colors.background),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    AppLoading()
+                }
+            }
+            LazyColumn(
+                Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { translationX = swipeOffset.value }
+                    .onSizeChanged { contentWidthPx = it.width }
+                    .pointerInput(post.postId, post.prev, post.next, swipeThresholdPx, swipeEdgeZonePx) {
+                        detectHorizontalDragGestures(
+                            onDragStart = { start ->
+                                if (swipeSettling) return@detectHorizontalDragGestures
+                                swipeStartInEdgeZone = contentWidthPx > 0 &&
+                                    (start.x < swipeEdgeZonePx || start.x > contentWidthPx - swipeEdgeZonePx)
+                                swipeTotalDragX = 0f
+                                swipeSide = 0
+                            },
+                            onHorizontalDrag = { _, dragAmount ->
+                                if (swipeSettling || swipeStartInEdgeZone) return@detectHorizontalDragGestures
+                                swipeTotalDragX += dragAmount
+                                // 移动超过一小段才锁定方向，避免抖动让占位左右横跳
+                                if (swipeSide == 0 && abs(swipeTotalDragX) > 24f) {
+                                    swipeSide = if (swipeTotalDragX < 0) -1 else 1
                                 }
-                                !swipeStartInEdgeZone &&
-                                    swipeTotalDragX >= swipeThresholdPx &&
-                                    post.prev != null -> {
-                                    // 从左往右滑 → 上一篇
-                                    hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    onOpenPost(post.prev)
+                                if (swipeSide != 0) {
+                                    val neighbor = swipeNeighborFor(swipeSide)
+                                    // 有相邻篇 → 整页跟手（钳制在一屏内）；没有 → 橡皮筋阻尼
+                                    val target = if (neighbor != null) {
+                                        swipeTotalDragX.coerceIn(
+                                            -contentWidthPx.toFloat(),
+                                            contentWidthPx.toFloat(),
+                                        )
+                                    } else {
+                                        swipeTotalDragX * 0.35f
+                                    }
+                                    scope.launch { swipeOffset.snapTo(target) }
                                 }
-                            }
-                            swipeTotalDragX = 0f
-                        },
-                        onDragCancel = { swipeTotalDragX = 0f },
-                    )
-                },
-            contentPadding = PaddingValues(top = topPadding, bottom = 24.dp),
-        ) {
+                            },
+                            onDragEnd = {
+                                if (!swipeSettling && !swipeStartInEdgeZone && swipeSide != 0) {
+                                    val neighbor = swipeNeighborFor(swipeSide)
+                                    val sideSign = if (swipeSide < 0) -1f else 1f
+                                    if (neighbor != null && abs(swipeOffset.value) >= swipeThresholdPx) {
+                                        // 达到阈值：当前页滑出、占位滑满 → 打开相邻篇
+                                        swipeSettling = true
+                                        hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        scope.launch {
+                                            swipeOffset.animateTo(
+                                                sideSign * contentWidthPx,
+                                                tween(durationMillis = 150),
+                                            )
+                                            onOpenPost(neighbor)
+                                        }
+                                    } else {
+                                        // 未达阈值 / 无相邻篇：弹回原位
+                                        swipeSettling = true
+                                        scope.launch {
+                                            swipeOffset.animateTo(0f, swipeSpringSpec)
+                                            swipeSide = 0
+                                            swipeSettling = false
+                                        }
+                                    }
+                                }
+                                swipeTotalDragX = 0f
+                            },
+                            onDragCancel = {
+                                if (!swipeSettling) {
+                                    swipeSettling = true
+                                    scope.launch {
+                                        swipeOffset.animateTo(0f, swipeSpringSpec)
+                                        swipeSide = 0
+                                        swipeSettling = false
+                                    }
+                                }
+                                swipeTotalDragX = 0f
+                            },
+                        )
+                    },
+                contentPadding = PaddingValues(top = topPadding, bottom = 24.dp),
+            ) {
             // ── 离线归档提示条：网络加载失败、正文来自本地收藏全文缓存时明确告知 ──
             if (showingArchived) {
                 item(key = "archived-banner") {
@@ -1118,6 +1191,7 @@ private fun DetailContent(
                     }
                 }
             }
+        }
         }
     }
 
