@@ -390,6 +390,30 @@ class SettingsManager @Inject constructor(@ApplicationContext context: Context) 
     }
 
     /**
+     * 帖子流视图（false = 列表，true = 网格）全局固定。
+     * 在首页 / 作者页切换视图时保存，所有列表页与下次启动保持一致。
+     */
+    fun isPostViewGrid(): Boolean {
+        return read { it[KEY_POST_VIEW_GRID] } ?: false
+    }
+
+    fun setPostViewGrid(grid: Boolean) {
+        write { it[KEY_POST_VIEW_GRID] = grid }
+    }
+
+    /**
+     * 收藏页优先显示的标签（0 = 帖子，1 = 作者）：跟随上次浏览的选择，
+     * 下次进入收藏页（含冷启动）直接落在该标签上。
+     */
+    fun getFavoritesInitialTab(): Int {
+        return read { it[KEY_FAVORITES_INITIAL_TAB] } ?: 0
+    }
+
+    fun setFavoritesInitialTab(tab: Int) {
+        write { it[KEY_FAVORITES_INITIAL_TAB] = tab.coerceIn(0, 1) }
+    }
+
+    /**
      * 收藏创作者时自动订阅（ARCH-FEATURE-003 联动遗留项）。
      * 默认开启：收藏即关注，该创作者的新帖自动进入内容更新订阅。
      * 可在设置页关闭；取消收藏不会自动退订（退订是用户显式意图）。
@@ -836,6 +860,8 @@ class SettingsManager @Inject constructor(@ApplicationContext context: Context) 
         private val KEY_AUTO_CHECK_UPDATE = booleanPreferencesKey("auto_check_update")
         private val KEY_HIDE_BOOKMARKED_CREATORS = booleanPreferencesKey("hide_bookmarked_creators")
         private val KEY_DEDUPE_BY_CREATOR = booleanPreferencesKey("dedupe_by_creator")
+        private val KEY_POST_VIEW_GRID = booleanPreferencesKey("post_view_grid")
+        private val KEY_FAVORITES_INITIAL_TAB = intPreferencesKey("favorites_initial_tab")
         private val KEY_AUTO_SUBSCRIBE_ON_BOOKMARK = booleanPreferencesKey("auto_subscribe_on_bookmark")
         private val KEY_UI_SCALE = floatPreferencesKey("ui_scale")
         private val KEY_FONT_SCALE = floatPreferencesKey("font_scale")

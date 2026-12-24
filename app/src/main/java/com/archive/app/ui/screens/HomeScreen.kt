@@ -200,6 +200,11 @@ class HomeViewModel @Inject constructor(
         sortMode.value = mode
         if (mode.needsFavedSeq) viewModelScope.launch { favoriteSeqRepository.ensureLoaded() }
     }
+
+    /** 帖子流视图（网格 / 列表）全局固定：切换即保存，所有列表页与重启后一致。 */
+    fun isPostViewGrid(): Boolean = settingsManager.isPostViewGrid()
+
+    fun setPostViewGrid(grid: Boolean) = settingsManager.setPostViewGrid(grid)
 }
 
 @Composable
@@ -216,7 +221,8 @@ fun HomeScreen(
     val menuController = LocalAppMenuController.current
 
     var searchActive by rememberSaveable { mutableStateOf(false) }
-    var isGrid by rememberSaveable { mutableStateOf(false) }
+    // 视图切换（网格 / 列表）全局固定：跟随上次选择，所有列表页与重启后一致
+    var isGrid by remember { mutableStateOf(viewModel.isPostViewGrid()) }
     var menuCenter by remember { mutableStateOf(Offset.Zero) }
 
     // 多选模式：顶栏与多选无关的控件一律让位（搜索、通知、视图切换、全屏菜单、排序）。
@@ -283,7 +289,10 @@ fun HomeScreen(
                                 contentDescription = "通知中心",
                             )
                             androidx.compose.material3.IconButton(
-                                onClick = { isGrid = !isGrid },
+                                onClick = {
+                                    isGrid = !isGrid
+                                    viewModel.setPostViewGrid(isGrid)
+                                },
                             ) {
                                 androidx.compose.material3.Icon(
                                     imageVector = if (isGrid) LucideIcons.listView else LucideIcons.gridView,
@@ -429,6 +438,10 @@ private fun PostsGridOrList(
                 if (p != null) "p/${p.service}/${p.creatorId}/${p.postId}" else "paging/$index"
             },
         ) { index ->
+            // 必须无条件触碰 Paging 条目：翻页与预取由对条目的访问驱动。此前只在
+            // sorted 缺项时才触碰，滚到已加载末尾后不再加载后续页 —— 表现为
+            // 「浏览作品只能浏览一部分」（1.0.9 回归）
+            items[index]
             // 触碰 Paging 的条目只为让它继续预取下一页；渲染顺序用排序后的列表
             val post = sorted.getOrNull(index) ?: items[index] ?: return@items
             Box(Modifier.animateItem()) {

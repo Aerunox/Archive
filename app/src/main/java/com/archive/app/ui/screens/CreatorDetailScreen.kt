@@ -145,6 +145,7 @@ class CreatorDetailViewModel @Inject constructor(
     private val creatorRepository: com.archive.app.data.repo.CreatorRepository,
     private val favoriteSeqRepository: FavoriteSeqRepository,
     private val authRepository: com.archive.data.repository.AuthRepository,
+    private val settingsManager: com.archive.core.store.SettingsManager,
 ) : ViewModel() {
 
     /** 相似 / 关联标签共用的行数据（与「发现」页同一布局）。 */
@@ -254,6 +255,11 @@ class CreatorDetailViewModel @Inject constructor(
         sortMode.value = mode
         if (mode.needsFavedSeq) viewModelScope.launch { favoriteSeqRepository.ensureLoaded() }
     }
+
+    /** 帖子流视图（网格 / 列表）全局固定：切换即保存，所有列表页与重启后一致。 */
+    fun isPostViewGrid(): Boolean = settingsManager.isPostViewGrid()
+
+    fun setPostViewGrid(grid: Boolean) = settingsManager.setPostViewGrid(grid)
 
     init {
         loadAll()
@@ -467,7 +473,8 @@ fun CreatorDetailScreen(
     // 帖子流的滚动与视图状态提升到本层：进入刷新要按「是否停留在顶部」判定
     val postsListState = rememberLazyListState()
     val postsGridState = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
-    var postsIsGrid by rememberSaveable { mutableStateOf(false) }
+    // 视图切换（网格 / 列表）全局固定：跟随上次选择，所有列表页与重启后一致
+    var postsIsGrid by remember { mutableStateOf(viewModel.isPostViewGrid()) }
 
     // 每次进入本页（含从帖子详情返回）自动刷新资料；帖子流**只有停留在顶部才刷新**：
     // 无占位分页整页重载后只呈现第一页，深处看完作品返回会把阅读位置打回开头；
@@ -563,7 +570,10 @@ fun CreatorDetailScreen(
                         listState = postsListState,
                         gridState = postsGridState,
                         isGrid = postsIsGrid,
-                        onToggleGrid = { postsIsGrid = !postsIsGrid },
+                        onToggleGrid = {
+                            postsIsGrid = !postsIsGrid
+                            viewModel.setPostViewGrid(postsIsGrid)
+                        },
                     )
                     1 -> AnnouncementsPane(
                         announcements = announcements,
@@ -733,6 +743,9 @@ private fun PostsPane(
                         },
                         span = { GridItemSpan(1) },
                     ) { index ->
+                        // 必须无条件触碰 Paging 条目：翻页与预取由对条目的访问驱动，
+                        // 缺了它滚到已加载末尾后不再加载后续页（1.0.9 回归）
+                        items[index]
                         val post = sortedPosts.getOrNull(index) ?: items[index] ?: return@items
                         PostCard(
                             post = post,
@@ -770,7 +783,8 @@ private fun PostsPane(
                             if (p != null) "${p.service}/${p.creatorId}/${p.postId}" else "paging/$index"
                         },
                     ) { index ->
-                        // key 与渲染内容用同一取数规则；items[index] 同时触发 Paging 加载与预取
+                        // 必须无条件触碰 Paging 条目（同上），key 与渲染内容用同一取数规则
+                        items[index]
                         val post = sortedPosts.getOrNull(index) ?: items[index] ?: return@items
                         PostCard(
                             post = post,

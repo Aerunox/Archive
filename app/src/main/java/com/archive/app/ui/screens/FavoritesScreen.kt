@@ -109,6 +109,7 @@ class FavoritesViewModel @Inject constructor(
     private val authRepository: AuthRepository,
     private val localStore: LocalStore,
     settingsRepository: SettingsRepository,
+    private val settingsManager: com.archive.core.store.SettingsManager,
 ) : ViewModel() {
 
     data class ListState<T>(
@@ -289,6 +290,11 @@ class FavoritesViewModel @Inject constructor(
     /** 云端收藏创作者的原始顺序（切换排序时重排用）。 */
     private var rawCreators: List<FavoriteCreator> = emptyList()
 
+    /** 收藏页优先显示的标签（0 = 帖子，1 = 作者）：跟随上次浏览的选择。 */
+    fun initialTab(): Int = settingsManager.getFavoritesInitialTab().coerceIn(0, 1)
+
+    fun setInitialTab(tab: Int) = settingsManager.setFavoritesInitialTab(tab)
+
     /** 收藏作者的排序方式（收藏序号 / 更新时间）。 */
     val creatorSortMode = MutableStateFlow(CreatorSortMode.UPDATED_DESC)
 
@@ -377,7 +383,8 @@ fun FavoritesScreen(
     val sortMode by viewModel.sortMode.collectAsStateWithLifecycle()
     val sortedPosts by viewModel.sortedPosts.collectAsStateWithLifecycle()
     val creatorSortMode by viewModel.creatorSortMode.collectAsStateWithLifecycle()
-    var tab by rememberSaveable { mutableIntStateOf(0) }
+    // 优先显示的标签跟随上次浏览的选择（持久化，冷启动也生效）
+    var tab by rememberSaveable { mutableIntStateOf(viewModel.initialTab()) }
 
     // 顶栏搜索：左上角放大镜进入搜索态，顶栏原位变成搜索栏过滤**已加载**的收藏作者；
     // 点 ❌（或「取消」）清空关键词并退出搜索态，顶栏恢复原状。
@@ -513,7 +520,10 @@ fun FavoritesScreen(
                 ),
                 selected = tab,
                 modifier = Modifier.padding(top = 4.dp),
-            ) { tab = it }
+            ) {
+                tab = it
+                viewModel.setInitialTab(it)
+            }
 
             AppPullToRefresh(
                 isRefreshing = if (tab == 0) postsState.loading else creatorsState.loading,
