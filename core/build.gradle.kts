@@ -36,7 +36,7 @@ dependencies {
     implementation("com.squareup.okhttp3:logging-interceptor:5.5.0")
 
     // Security - EncryptedSharedPreferences（SessionManager 多账号加密存储）
-    api("androidx.security:security-crypto:1.1.0-alpha06")
+    api("androidx.security:security-crypto:1.1.0")
 
     // Jetpack DataStore
     implementation("androidx.datastore:datastore-preferences:1.2.1")
