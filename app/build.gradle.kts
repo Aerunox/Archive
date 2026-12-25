@@ -148,8 +148,8 @@ dependencies {
     // Pawchive 功能拓展模块（下载中心/订阅通知/多账号/离线归档/Cloudflare 通关）
     implementation(project(":core"))
     implementation(project(":data"))
-    implementation("com.google.code.gson:gson:2.10.1")
-    implementation("androidx.documentfile:documentfile:1.0.1")
+    implementation("com.google.code.gson:gson:2.15.0")
+    implementation("androidx.documentfile:documentfile:1.1.0")
 
     implementation(libs.retrofit)
     implementation(libs.retrofit.kotlinx.serialization)
@@ -169,7 +169,7 @@ dependencies {
 
     // 端上文字识别：PP-OCR（PaddleOCR）模型 + ONNX Runtime 推理。
     // 模型与字典放在 app/src/main/assets/ocr/，管线见 com.archive.app.ocr.OcrEngine。
-    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.22.0")
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")
 
     implementation(libs.miuix.ui)
     implementation(libs.miuix.preference)
@@ -181,5 +181,5 @@ dependencies {
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.androidx.paging.runtime)
     // 同一份 ONNX 模型在 JVM 上跑：OcrEngineTest 用它验证预/后处理与 PaddleOCR 是否对齐
-    testImplementation("com.microsoft.onnxruntime:onnxruntime:1.22.0")
+    testImplementation("com.microsoft.onnxruntime:onnxruntime:1.32.0")
 }
