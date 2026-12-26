@@ -1,7 +1,13 @@
 package com.archive.app.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -19,11 +25,16 @@ import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Velocity
@@ -52,6 +63,8 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -70,6 +83,8 @@ import androidx.paging.PagingData
 import androidx.paging.cachedIn
 import androidx.paging.compose.collectAsLazyPagingItems
 import androidx.paging.compose.itemKey
+import com.archive.app.data.CreatorRef
+import com.archive.app.data.CreatorSequenceStore
 import com.archive.core.model.FanCard
 import com.archive.core.model.SimilarCreator
 import com.archive.data.repository.CreatorSubscriptionRepository
@@ -87,6 +102,7 @@ import com.archive.app.ui.components.CreatorRow
 import com.archive.app.ui.components.HtmlText
 import com.archive.app.ui.components.MultiFallbackImage
 import com.archive.app.ui.components.PostCard
+import com.archive.app.ui.components.openUrl
 import com.archive.app.ui.components.ScrollToTopButton
 import com.archive.app.ui.components.rememberListScrollToTopState
 import com.archive.app.ui.design.AppCard
@@ -112,6 +128,8 @@ import com.archive.app.ui.theme.onServiceBrandColor
 import com.archive.app.ui.theme.serviceBrandColor
 import com.archive.app.util.Fmt
 import com.archive.app.util.FavedSeqIndex
+import com.archive.app.util.CreatorExternalLinks
+import com.archive.app.util.FanboxPixivLink
 import com.archive.app.util.PostSortMode
 import com.archive.app.util.sortedFor
 import com.archive.app.data.repo.FavoriteSeqRepository
@@ -134,6 +152,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 @OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
 @HiltViewModel
@@ -146,6 +165,7 @@ class CreatorDetailViewModel @Inject constructor(
     private val favoriteSeqRepository: FavoriteSeqRepository,
     private val authRepository: com.archive.data.repository.AuthRepository,
     private val settingsManager: com.archive.core.store.SettingsManager,
+    private val creatorSequenceStore: CreatorSequenceStore,
 ) : ViewModel() {
 
     /** 相似 / 关联标签共用的行数据（与「发现」页同一布局）。 */
@@ -162,6 +182,53 @@ class CreatorDetailViewModel @Inject constructor(
 
     val service: String = savedStateHandle.get<String>("service") ?: ""
     val creatorId: String = savedStateHandle.get<String>("creatorId") ?: ""
+
+    /** 来源列表快照键：只有发现页 / 收藏页 / 相似·关联作者进入时非空，其余入口不启用滑动。 */
+    private val seqKey: String = savedStateHandle.get<String>("seq").orEmpty()
+    private val seqPos: Int = savedStateHandle.get<Int>("pos") ?: -1
+
+    /** 是否启用左右滑动切换作者（有来源快照且能在快照里定位到当前作者）。 */
+    val swipeEnabled = MutableStateFlow(false)
+    val prevCreator = MutableStateFlow<CreatorRef?>(null)
+    val nextCreator = MutableStateFlow<CreatorRef?>(null)
+
+    /** 与滑动同一解析的完整目标路由；[direction] -1 = 下一位，+1 = 上一位。 */
+    fun neighborRoute(direction: Int): String? {
+        val target = (if (direction < 0) nextCreator.value else prevCreator.value) ?: return null
+        val list = creatorSequenceStore.get(seqKey)
+            ?: return Routes.creator(target.service, target.id)
+        val index = list.indexOfFirst { it.service == target.service && it.id == target.id }
+        return if (index >= 0) Routes.creator(target.service, target.id, seqKey, index)
+        else Routes.creator(target.service, target.id)
+    }
+
+    /** 解析相邻作者：严格沿来源列表快照，到列表边界为 null（滑动弹回，不跳出列表）。 */
+    private fun loadNeighbors() {
+        val list = seqKey.takeIf { it.isNotBlank() }?.let { creatorSequenceStore.get(it) }
+            ?: return
+        val byId = list.indexOfFirst { it.service == service && it.id == creatorId }
+        val byPos = seqPos.takeIf { it in list.indices }?.takeIf {
+            list[it].service == service && list[it].id == creatorId
+        }
+        val index = if (byId >= 0) byId else byPos ?: return
+        swipeEnabled.value = true
+        prevCreator.value = list.getOrNull(index - 1)
+        nextCreator.value = list.getOrNull(index + 1)
+    }
+
+    /** 从相似 / 关联作者列表点进作者页：保存该列表顺序快照并返回带快照的路由。 */
+    fun routeForRelatedCreator(
+        key: String,
+        rows: List<CreatorRowUi>,
+        target: CreatorRowUi,
+    ): String {
+        val refs = rows.distinctBy { it.service to it.id }
+            .map { CreatorRef(it.service, it.id) }
+        creatorSequenceStore.put(key, refs)
+        val pos = refs.indexOfFirst { it.service == target.service && it.id == target.id }
+        return if (pos >= 0) Routes.creator(target.service, target.id, key, pos)
+        else Routes.creator(target.service, target.id)
+    }
 
     val profile = MutableStateFlow<CreatorProfile?>(null)
     val profileError = MutableStateFlow<String?>(null)
@@ -186,8 +253,17 @@ class CreatorDetailViewModel @Inject constructor(
     val updateNotify = MutableStateFlow(false)
     val updatePush = MutableStateFlow(false)
 
+    /** 从 FANBOX 网页头像下方 pixiv 标志识别出的真实 pixiv 主页；null = 没有或未检测到。 */
+    val pixivUrl = MutableStateFlow<String?>(null)
+
     /** 一次性提示（Toast 用）：关注结果、未登录、保存失败等。 */
     val message = MutableStateFlow<String?>(null)
+
+    fun detectPixiv(paidPageUrl: String?) {
+        viewModelScope.launch {
+            pixivUrl.value = FanboxPixivLink.detect(paidPageUrl)
+        }
+    }
 
     fun consumeMessage() {
         message.value = null
@@ -263,6 +339,7 @@ class CreatorDetailViewModel @Inject constructor(
 
     init {
         loadAll()
+        loadNeighbors()
     }
 
     /** 作者资料请求代际：loadAll 可能重入（返回本页自动刷新），旧请求的失败不能盖掉新请求的成功。 */
@@ -464,6 +541,7 @@ fun CreatorDetailScreen(
     val updateNotify by viewModel.updateNotify.collectAsStateWithLifecycle()
     val updatePush by viewModel.updatePush.collectAsStateWithLifecycle()
     val message by viewModel.message.collectAsStateWithLifecycle()
+    val pixivUrl by viewModel.pixivUrl.collectAsStateWithLifecycle()
     val selectedTag by viewModel.selectedTag.collectAsStateWithLifecycle()
     val query by viewModel.query.collectAsStateWithLifecycle()
     val items = viewModel.posts.collectAsLazyPagingItems()
@@ -507,6 +585,44 @@ fun CreatorDetailScreen(
         // 长按关注按钮打开的小窗口
         var showReminder by remember { mutableStateOf(false) }
         val context = LocalContext.current
+
+        // ── 左右滑动切换上一位 / 下一位作者 ──
+        // 仅当从发现页 / 收藏页 / 相似·关联作者列表进入（viewModel.swipeEnabled）时启用；
+        // 首页等其他入口没有来源快照，本页保持原版行为，不注册滑动。
+        // 与帖子详情同款跟手逻辑：左滑 → 下一位，右滑 → 上一位；超过阈值切换，
+        // 不足或到列表边界弹回；屏幕左右边缘 24dp 内起滑让给系统返回手势。
+        val swipeEnabled by viewModel.swipeEnabled.collectAsStateWithLifecycle()
+        val prevCreator by viewModel.prevCreator.collectAsStateWithLifecycle()
+        val nextCreator by viewModel.nextCreator.collectAsStateWithLifecycle()
+        val swipeScope = rememberCoroutineScope()
+        val swipeOffset = remember { Animatable(0f) }
+        var swipeTotalDragX by remember { mutableStateOf(0f) }
+        var swipeSide by remember { mutableStateOf(0) } // -1 = 下一位，1 = 上一位，0 = 未定
+        var swipeStartInEdgeZone by remember { mutableStateOf(false) }
+        var swipeSettling by remember { mutableStateOf(false) }
+        var contentWidthPx by remember { mutableStateOf(0) }
+        val swipeThresholdPx = with(LocalDensity.current) { 110.dp.toPx() }
+        val swipeEdgeZonePx = with(LocalDensity.current) { 24.dp.toPx() }
+        val swipeSpringSpec = spring<Float>(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = Spring.StiffnessMedium,
+        )
+        val hapticFeedback = LocalHapticFeedback.current
+
+        fun swipeNeighborRoute(side: Int): String? = viewModel.neighborRoute(side)
+
+        fun onSwipeNavigateTo(targetRoute: String) {
+            // 滑动动画已在本页播完：打标记让 NavHost 用瞬时转场，避免再叠一次滑入滑出
+            navController.currentBackStackEntry?.savedStateHandle
+                ?.set(Routes.KEY_SWIPE_NAVIGATED, true)
+            navController.navigate(targetRoute) {
+                // 用当前目的地模板弹掉旧作者页，带不带 seq 参数都能匹配，避免返回栈堆积
+                popUpTo(navController.currentDestination?.route ?: Routes.CREATOR) {
+                    inclusive = true
+                }
+            }
+        }
+
         LaunchedEffect(message) {
             message?.let {
                 android.widget.Toast.makeText(context, it, android.widget.Toast.LENGTH_SHORT).show()
@@ -514,11 +630,109 @@ fun CreatorDetailScreen(
             }
         }
 
+        // 没有来源快照时完全不挂手势，首页等入口的行为与官方 v1.0.14 完全一致
+        val swipeModifier = if (swipeEnabled) {
+            Modifier
+                .graphicsLayer { translationX = swipeOffset.value }
+                .onSizeChanged { contentWidthPx = it.width }
+                .pointerInput(
+                    service,
+                    creatorId,
+                    prevCreator,
+                    nextCreator,
+                    swipeThresholdPx,
+                    swipeEdgeZonePx,
+                    selectionScoped,
+                ) {
+                    detectHorizontalDragGestures(
+                        onDragStart = { start ->
+                            if (swipeSettling || selectionScoped) return@detectHorizontalDragGestures
+                            swipeStartInEdgeZone = contentWidthPx > 0 &&
+                                (start.x < swipeEdgeZonePx || start.x > contentWidthPx - swipeEdgeZonePx)
+                            swipeTotalDragX = 0f
+                            swipeSide = 0
+                        },
+                        onHorizontalDrag = { _, dragAmount ->
+                            if (swipeSettling || swipeStartInEdgeZone || selectionScoped) {
+                                return@detectHorizontalDragGestures
+                            }
+                            swipeTotalDragX += dragAmount
+                            // 移动超过一小段才锁定方向，避免抖动让方向来回翻转
+                            if (swipeSide == 0 && abs(swipeTotalDragX) > 24f) {
+                                swipeSide = if (swipeTotalDragX < 0) -1 else 1
+                            }
+                            if (swipeSide != 0) {
+                                val neighbor = swipeNeighborRoute(swipeSide)
+                                // 有相邻作者 → 整页跟手（钳制在一屏内）；没有 → 橡皮筋阻尼
+                                val target = if (neighbor != null) {
+                                    swipeTotalDragX.coerceIn(
+                                        -contentWidthPx.toFloat(),
+                                        contentWidthPx.toFloat(),
+                                    )
+                                } else {
+                                    swipeTotalDragX * 0.35f
+                                }
+                                swipeScope.launch { swipeOffset.snapTo(target) }
+                            }
+                        },
+                        onDragEnd = {
+                            if (!swipeSettling && !swipeStartInEdgeZone && !selectionScoped && swipeSide != 0) {
+                                val neighbor = swipeNeighborRoute(swipeSide)
+                                val sideSign = if (swipeSide < 0) -1f else 1f
+                                if (neighbor != null && abs(swipeOffset.value) >= swipeThresholdPx) {
+                                    swipeSettling = true
+                                    hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    swipeScope.launch {
+                                        swipeOffset.animateTo(
+                                            sideSign * contentWidthPx,
+                                            tween(durationMillis = 150),
+                                        )
+                                        onSwipeNavigateTo(neighbor)
+                                    }
+                                } else {
+                                    swipeSettling = true
+                                    swipeScope.launch {
+                                        swipeOffset.animateTo(0f, swipeSpringSpec)
+                                        swipeSide = 0
+                                        swipeSettling = false
+                                    }
+                                }
+                            }
+                            swipeTotalDragX = 0f
+                        },
+                        onDragCancel = {
+                            if (!swipeSettling) {
+                                swipeSettling = true
+                                swipeScope.launch {
+                                    swipeOffset.animateTo(0f, swipeSpringSpec)
+                                    swipeSide = 0
+                                    swipeSettling = false
+                                }
+                            }
+                            swipeTotalDragX = 0f
+                        },
+                    )
+                }
+        } else {
+            Modifier
+        }
+
         Column(
             Modifier
                 .fillMaxSize()
-                .padding(top = padding.calculateTopPadding()),
+                .padding(top = padding.calculateTopPadding())
+                .then(swipeModifier),
         ) {
+            val displayPlatform = profile?.service ?: service
+            val paidPageUrl = CreatorExternalLinks.paidPageUrl(
+                displayPlatform,
+                creatorId,
+                profile?.publicId,
+            )
+            LaunchedEffect(paidPageUrl) {
+                viewModel.detectPixiv(paidPageUrl)
+            }
+            val hasPixiv = !pixivUrl.isNullOrBlank()
             // 多选时信息栏整块隐去（保留占位）：多选条压在这一带上，
             // 关注按钮、头像这些与多选无关，留着既会被压住、也仍然点得着
             Box(Modifier.fillMaxWidth().selectionChromeHidden(selectionScoped)) {
@@ -526,10 +740,39 @@ fun CreatorDetailScreen(
                     state = infoBarScroll,
                     iconUrl = UrlProvider.iconUrl(settings.baseUrl, service, creatorId),
                     name = profile?.name ?: creatorId,
-                    platform = profile?.service ?: service,
+                    platform = displayPlatform,
                     updatedText = profile?.updated?.let { Fmt.relativeIso(it) },
                     errorText = profileError,
                     following = isFollowing,
+                    hasPixiv = hasPixiv,
+                    onOpenPaidPage = {
+                        if (paidPageUrl != null) {
+                            openUrl(context, paidPageUrl)
+                        } else {
+                            android.widget.Toast.makeText(
+                                context, "暂无该作者的收费主页", android.widget.Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                    },
+                    onCopyName = {
+                        val nameToCopy = profile?.name ?: creatorId
+                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE)
+                            as? ClipboardManager
+                        clipboard?.setPrimaryClip(ClipData.newPlainText("作者名字", nameToCopy))
+                        android.widget.Toast.makeText(
+                            context, "已复制作者名字", android.widget.Toast.LENGTH_SHORT,
+                        ).show()
+                    },
+                    onOpenPixiv = {
+                        val target = pixivUrl
+                        if (target != null) {
+                            openUrl(context, target)
+                        } else {
+                            android.widget.Toast.makeText(
+                                context, "该作者没有 pixiv 主页", android.widget.Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                    },
                     onToggleFollow = viewModel::toggleFollow,
                     onLongPressFollow = { showReminder = true },
                 )
@@ -595,14 +838,22 @@ fun CreatorDetailScreen(
                     4 -> SimilarPane(
                         rows = similarRows,
                         baseUrl = settings.baseUrl,
-                        navController = navController,
                         bottomPadding = padding.calculateBottomPadding(),
+                        onOpenCreator = { row ->
+                            navController.navigate(
+                                viewModel.routeForRelatedCreator("creator-similar", similarRows, row),
+                            )
+                        },
                     )
                     else -> LinksPane(
                         rows = linkRows,
                         baseUrl = settings.baseUrl,
-                        navController = navController,
                         bottomPadding = padding.calculateBottomPadding(),
+                        onOpenCreator = { row ->
+                            navController.navigate(
+                                viewModel.routeForRelatedCreator("creator-links", linkRows, row),
+                            )
+                        },
                     )
                 }
             }
@@ -913,8 +1164,8 @@ private fun FancardsPane(
 private fun SimilarPane(
     rows: List<CreatorDetailViewModel.CreatorRowUi>,
     baseUrl: String,
-    navController: NavHostController,
     bottomPadding: androidx.compose.ui.unit.Dp,
+    onOpenCreator: (CreatorDetailViewModel.CreatorRowUi) -> Unit,
 ) {
     LazyColumn(
         Modifier.fillMaxSize().appListModifier(),
@@ -935,7 +1186,7 @@ private fun SimilarPane(
                 // 行点击是跳转到该作者，行尾用「查看」文字按钮提示语义，
                 // 不用展开箭头（那是发现页原地展开的样式）
                 trailingLabel = "查看",
-                onClick = { navController.navigate(Routes.creator(row.service, row.id)) },
+                onClick = { onOpenCreator(row) },
             )
         }
     }
@@ -945,8 +1196,8 @@ private fun SimilarPane(
 private fun LinksPane(
     rows: List<CreatorDetailViewModel.CreatorRowUi>,
     baseUrl: String,
-    navController: NavHostController,
     bottomPadding: androidx.compose.ui.unit.Dp,
+    onOpenCreator: (CreatorDetailViewModel.CreatorRowUi) -> Unit,
 ) {
     LazyColumn(
         Modifier.fillMaxSize().appListModifier(),
@@ -964,7 +1215,7 @@ private fun LinksPane(
                 baseUrl = baseUrl,
                 favorited = row.favorited,
                 updatedText = row.updatedText,
-                onClick = { navController.navigate(Routes.creator(row.service, row.id)) },
+                onClick = { onOpenCreator(row) },
             )
         }
     }
@@ -1081,10 +1332,11 @@ private fun rememberCreatorInfoBarScrollState(): CreatorInfoBarScrollState {
 }
 
 /**
- * 作者信息栏：头像 + 名称 + 「平台 · 最新更新」+ 关注按钮。
+ * 作者信息栏：头像 + 名称 + 「平台 · 最新更新」+ pixiv 按钮 + 关注按钮。
  *
  * 不显示横幅大图（保持信息紧凑）；名称下方那一行**只留平台名与最新更新时间**——
- * 原来还跟着平台内的公开 id，与上面的名字重复，去掉后更清爽。 */
+ * 原来还跟着平台内的公开 id，与上面的名字重复，去掉后更清爽。
+ * 头像与名字行：点按打开作者原站收费主页，长按复制作者名字。 */
 @Composable
 private fun CreatorInfoBar(
     state: CreatorInfoBarScrollState,
@@ -1094,6 +1346,10 @@ private fun CreatorInfoBar(
     updatedText: String?,
     errorText: String?,
     following: Boolean,
+    hasPixiv: Boolean,
+    onOpenPaidPage: () -> Unit,
+    onCopyName: () -> Unit,
+    onOpenPixiv: () -> Unit,
     onToggleFollow: () -> Unit,
     onLongPressFollow: () -> Unit,
 ) {
@@ -1113,42 +1369,81 @@ private fun CreatorInfoBar(
                     .padding(top = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                CreatorAvatar(
-                    url = iconUrl,
-                    modifier = Modifier
-                        .size(56.dp)
-                        .clip(CircleShape),
-                    contentDescription = "作者头像",
-                )
-                Column(
+                Row(
                     Modifier
                         .weight(1f)
-                        .padding(start = 12.dp),
+                        .combinedClickable(onClick = onOpenPaidPage, onLongClick = onCopyName)
+                        .padding(end = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    AppText(
-                        name,
-                        style = AppTextStyle.TITLE,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                    CreatorAvatar(
+                        url = iconUrl,
+                        modifier = Modifier
+                            .size(56.dp)
+                            .clip(CircleShape),
+                        contentDescription = "作者头像",
                     )
-                    AppText(
-                        platform + (updatedText?.let { " · 更新 " + it } ?: ""),
-                        style = AppTextStyle.SECONDARY,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(top = 2.dp),
+                    Column(
+                        Modifier
+                            .weight(1f)
+                            .padding(start = 12.dp),
+                    ) {
+                        AppText(
+                            name,
+                            style = AppTextStyle.TITLE,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        AppText(
+                            platform + (updatedText?.let { " · 更新 " + it } ?: ""),
+                            style = AppTextStyle.SECONDARY,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(top = 2.dp),
+                        )
+                    }
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    PixivPill(hasPixiv = hasPixiv, onClick = onOpenPixiv)
+                    FollowPill(
+                        following = following,
+                        onClick = onToggleFollow,
+                        onLongClick = onLongPressFollow,
                     )
                 }
-                FollowPill(
-                    following = following,
-                    onClick = onToggleFollow,
-                    onLongClick = onLongPressFollow,
-                )
             }
             errorText?.let {
                 AppText(it, style = AppTextStyle.SMALL, modifier = Modifier.padding(top = 8.dp))
             }
         }
+    }
+}
+
+/**
+ * pixiv 直达按钮：位于关注按钮左侧，与关注按钮同一胶囊样式。
+ * 蓝色 = 该平台作者有 pixiv 主页，点击直达；红色 = 该平台没有 pixiv，点击给出提示。
+ */
+@Composable
+private fun PixivPill(
+    hasPixiv: Boolean,
+    onClick: () -> Unit,
+) {
+    Box(
+        Modifier
+            .clip(RoundedCornerShape(50))
+            .background(if (hasPixiv) Color(0xFF0096FA) else Color(0xFFE0393E))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+    ) {
+        AppText(
+            text = "pixiv",
+            style = AppTextStyle.SECONDARY,
+            color = Color.White,
+            fontWeight = FontWeight.SemiBold,
+        )
     }
 }
 

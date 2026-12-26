@@ -34,8 +34,8 @@ enum class PostSortMode(val label: String, val shortLabel: String) {
 enum class CreatorSortMode(val label: String, val shortLabel: String) {
     UPDATED_DESC("更新时间：新 → 旧", "最新更新"),
     UPDATED_ASC("更新时间：旧 → 新", "最早更新"),
-    FAVED_DESC("收藏：多 → 少", "收藏多→少"),
-    FAVED_ASC("收藏：少 → 多", "收藏少→多"),
+    FAVED_DESC("收藏：新 → 旧", "收藏新→旧"),
+    FAVED_ASC("收藏：旧 → 新", "收藏旧→新"),
     RELEVANCE("搜索相关度", "相关度"),
     ;
 

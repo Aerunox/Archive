@@ -145,6 +145,7 @@ class PostDetailViewModel @Inject constructor(
     private val creatorSubscriptionRepository: CreatorSubscriptionRepository,
     private val settingsManager: SettingsManager,
     private val downloadEnqueuer: DownloadEnqueuer,
+    private val downloadRepository: com.archive.data.repository.DownloadRepository,
     private val favoriteActions: com.archive.app.data.repo.FavoriteActions,
     private val displayNames: com.archive.app.data.repo.DisplayNames,
     private val postSequenceStore: com.archive.app.data.PostSequenceStore,
@@ -411,10 +412,80 @@ class PostDetailViewModel @Inject constructor(
 
     fun download(attachment: Attachment) = enqueue(attachment)
 
-    /** 保存全部图片（顶栏动作，对照 Pawchive 的 btn_save_all_images）。 */
-    fun downloadAllImages(post: PostDetail) {
+    /**
+     * 全部保存到相册（顶栏相册图标）：帖子内全部图片/视频取原图原文件，
+     * 按「文件命名格式」设置先命名，再逐个直接写入系统相册
+     * （MediaStore，Pictures/Pawchive 或 Movies/Pawchive）。
+     * 不走下载目录与「是否建子文件夹」设置；逐个串行下载，结束弹结果提示。
+     */
+    fun saveAllToGallery() {
+        val post = detail.value?.getOrNull() ?: return
+        val files = listOfNotNull(post.file) + post.attachments
+        if (files.isEmpty()) {
+            message.value = context.getString(com.archive.app.R.string.unknown_error)
+            return
+        }
+        viewModelScope.launch {
+            var ok = 0
+            var fail = 0
+            for ((index, attachment) in files.withIndex()) {
+                val url = UrlProvider.downloadUrl(baseUrl.value, attachment.path, attachment.tempDownloadUrl)
+                if (url == null) { fail++; continue }
+                val name = attachment.displayName()
+                val ext = name.substringAfterLast('.', "").lowercase()
+                val mime = when {
+                    ext in GALLERY_IMAGE_EXTS -> "image/$ext"
+                    ext in GALLERY_VIDEO_EXTS -> "video/$ext"
+                    else -> null // 非图片/视频附件不进相册，跳过
+                }
+                if (mime == null) continue
+                runCatching {
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        com.archive.core.api.ApiClient.sharedOkHttpClient.newCall(
+                            okhttp3.Request.Builder().url(url).build()
+                        ).execute().use { resp ->
+                            if (!resp.isSuccessful) throw Exception("HTTP ${resp.code}")
+                            // 「文件命名格式」：先命名，再保存到相册
+                            val finalName = downloadRepository.formatFileName(
+                                name,
+                                post.title.takeIf { it.isNotBlank() },
+                                index + 1,
+                            )
+                            val target = downloadRepository.openGalleryStream(finalName, mime)
+                            try {
+                                resp.body?.byteStream()?.use { input ->
+                                    target.outputStream.use { output -> input.copyTo(output, 64 * 1024) }
+                                } ?: throw Exception("empty body")
+                            } catch (e: Exception) {
+                                downloadRepository.abandonDownload(target.uri, target.isSaf)
+                                throw e
+                            }
+                            downloadRepository.finalizeDownload(target.uri)
+                        }
+                    }
+                }.onSuccess { ok++ }.onFailure { fail++ }
+            }
+            message.value = when {
+                fail == 0 && ok > 0 -> "已全部保存到相册（$ok 个）"
+                ok == 0 -> "保存到相册失败"
+                else -> "保存到相册：$ok 个成功、$fail 个失败"
+            }
+        }
+    }
+
+    private val GALLERY_IMAGE_EXTS = setOf("jpg", "jpeg", "png", "gif", "webp", "bmp")
+    private val GALLERY_VIDEO_EXTS = setOf("mp4", "webm", "mov", "mkv", "m4v")
+
+    /**
+     * 下载全部文件（顶栏下载图标）：不再只挑图片 —— 图片、视频、压缩包、其他附件
+     * 只要是文件全部入队。下载不了的（无地址 / 临时链接已过期）静默跳过，避免逐个弹提示。
+     */
+    fun downloadAllFiles(post: PostDetail) {
         (listOfNotNull(post.file) + post.attachments)
-            .filter { it.kind() == MediaKind.IMAGE }
+            .filter { att ->
+                !att.tempLinkExpired() &&
+                    UrlProvider.downloadUrl(baseUrl.value, att.path, att.tempDownloadUrl) != null
+            }
             .forEach { enqueue(it) }
     }
 
@@ -442,10 +513,17 @@ class PostDetailViewModel @Inject constructor(
         }
         viewModelScope.launch {
             runCatching {
+                val post = detail.value?.getOrNull()
+                // 「按作品分文件夹存放」：以作品标题归档；统一目录存放时由 DownloadCenter 忽略
+                val subfolder = post?.title?.takeIf { it.isNotBlank() }
+                // 「文件顺序」命名格式：该文件在作品内的网站排序（主文件 + 附件，1 起算）
+                val ordered = post?.let { listOfNotNull(it.file) + it.attachments } ?: emptyList()
+                val orderIndex = ordered.indexOfFirst { it.path != null && it.path == attachment.path }
+                    .takeIf { it >= 0 }?.plus(1)
                 when {
-                    ext in imageExts -> downloadEnqueuer.enqueueImageDownload(url, name, mime)
-                    ext in videoExts -> downloadEnqueuer.enqueueVideoDownload(url, name, mime)
-                    else -> downloadEnqueuer.enqueueAttachmentDownload(url, name, mime)
+                    ext in imageExts -> downloadEnqueuer.enqueueImageDownload(url, name, mime, subfolder, orderIndex)
+                    ext in videoExts -> downloadEnqueuer.enqueueVideoDownload(url, name, mime, subfolder, orderIndex)
+                    else -> downloadEnqueuer.enqueueAttachmentDownload(url, name, mime, subfolder, orderIndex)
                 }
             }.onFailure {
                 message.value = context.getString(
@@ -493,7 +571,7 @@ fun PostDetailScreen(
                 onBack = { navController.popBackStack() },
                 actions = {
                     AppIconButton(
-                        onClick = { detailResult?.getOrNull()?.let { viewModel.downloadAllImages(it) } },
+                        onClick = { detailResult?.getOrNull()?.let { viewModel.downloadAllFiles(it) } },
                         icon = LucideIcons.downloads,
                         contentDescription = androidx.compose.ui.res.stringResource(com.archive.app.R.string.save_all_images),
                     )
@@ -532,7 +610,8 @@ fun PostDetailScreen(
                     isSubscribed = isSubscribed,
                     showingArchived = showingArchived,
                     onToggleSubscribe = viewModel::toggleSubscribe,
-                    onDownloadAll = { viewModel.downloadAllImages(post) },
+                    onDownloadAll = { viewModel.downloadAllFiles(post) },
+                    onSaveAllToGallery = { viewModel.saveAllToGallery() },
                     comments = comments,
                     commentsError = commentsError,
                     revisions = revisions,
@@ -584,6 +663,7 @@ private fun DetailContent(
     showingArchived: Boolean,
     onToggleSubscribe: () -> Unit,
     onDownloadAll: () -> Unit,
+    onSaveAllToGallery: () -> Unit,
     comments: List<PostComment>,
     commentsError: Boolean,
     revisions: List<PostRevision>,
@@ -1046,6 +1126,13 @@ private fun DetailContent(
                         text = null,
                         contentDescription = androidx.compose.ui.res.stringResource(com.archive.app.R.string.cd_share),
                         onClick = { share() },
+                    )
+                    // 分享图标旁的相册图标：本帖全部图片/视频取原图原文件直接存进系统相册
+                    DetailAction(
+                        icon = LucideIcons.image,
+                        text = null,
+                        contentDescription = "全部保存到相册",
+                        onClick = onSaveAllToGallery,
                     )
                 }
                 AppDivider()

@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import com.archive.app.ui.design.AppIconButton
 import com.archive.app.ui.design.AppSearchField
 import com.archive.app.ui.design.lucide.LucideIcons
@@ -30,6 +31,7 @@ fun ExpandableSearchField(
     onSearch: (String) -> Unit,
     modifier: Modifier = Modifier,
     placeholder: String = "搜索",
+    iconTint: Color? = null,
 ) {
     Box(modifier, contentAlignment = Alignment.CenterEnd) {
         if (expanded) {
@@ -47,6 +49,7 @@ fun ExpandableSearchField(
                 onClick = { onExpandedChange(true) },
                 icon = LucideIcons.search,
                 contentDescription = "搜索",
+                tint = iconTint,
             )
         }
     }

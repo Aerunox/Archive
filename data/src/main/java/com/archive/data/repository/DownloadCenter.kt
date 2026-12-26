@@ -157,16 +157,16 @@ class DownloadCenter @Inject constructor(
     // CancellationException 走协程结构化并发，catch 块据此标 CANCELLED 而非 FAILED。
 
     override suspend fun enqueueImageDownload(
-        url: String, fileName: String, mimeType: String
-    ): String = enqueueDownload(url, fileName, mimeType, DownloadType.IMAGE)
+        url: String, fileName: String, mimeType: String, subfolderName: String?, orderIndex: Int?
+    ): String = enqueueDownload(url, fileName, mimeType, DownloadType.IMAGE, subfolderName, orderIndex)
 
     override suspend fun enqueueVideoDownload(
-        url: String, fileName: String, mimeType: String
-    ): String = enqueueDownload(url, fileName, mimeType, DownloadType.VIDEO)
+        url: String, fileName: String, mimeType: String, subfolderName: String?, orderIndex: Int?
+    ): String = enqueueDownload(url, fileName, mimeType, DownloadType.VIDEO, subfolderName, orderIndex)
 
     override suspend fun enqueueAttachmentDownload(
-        url: String, fileName: String, mimeType: String
-    ): String = enqueueDownload(url, fileName, mimeType, DownloadType.ATTACHMENT)
+        url: String, fileName: String, mimeType: String, subfolderName: String?, orderIndex: Int?
+    ): String = enqueueDownload(url, fileName, mimeType, DownloadType.ATTACHMENT, subfolderName, orderIndex)
 
     /**
      * preview_only 文件（站点仅收录预览、原图未导入，直接下载必 404）不发起下载，
@@ -207,7 +207,9 @@ class DownloadCenter @Inject constructor(
         url: String,
         fileName: String,
         mimeType: String,
-        type: DownloadType
+        type: DownloadType,
+        subfolderName: String? = null,
+        orderIndex: Int? = null
     ): String = enqueueMutex.withLock {
         // 加锁保证 find → create → upsert 三段为原子操作。
         // 否则快速连续点击时，两个 enqueueDownload 交错执行，
@@ -222,32 +224,75 @@ class DownloadCenter @Inject constructor(
                 feedback.alreadyQueued(record.fileName)
                 return@withLock record.id
             }
-            // 记录存在但没有活跃下载 → 重新启动下载
+            // 记录存在但没有活跃下载 → 重新启动下载（沿用记录上已解析的子目录，不新建）
             Log.i(TAG, "enqueueDownload: restarting stale record ${record.id}")
             feedback.started(record.fileName)
             launchDownload(record)
             return@withLock record.id
         }
 
+        // 「按作品分文件夹存放」：入队时解析唯一子目录名（同批同作品复用同一个）
+        val subfolder = resolveBatchSubfolder(subfolderName)
+
+        // 「文件命名格式」：按设置把原始文件名转换成最终保存名
+        // （原始文件名 / 文件顺序「作品名(1)」/ 标题_时间「作品名_20251225-0742」）。
+        // 去重指纹仍用原始文件名：改命名格式不会让同一文件重复下载。
+        val finalFileName = downloadRepository.formatFileName(fileName, subfolderName, orderIndex)
+
         // 创建新下载记录
         val record = DownloadRecord(
             id = UUID.randomUUID().toString(),
             url = url,
-            fileName = fileName,
+            fileName = finalFileName,
             mimeType = mimeType,
             type = type,
             dedupKey = key,
             status = DownloadStatus.PENDING,
-            createdAt = System.currentTimeMillis()
+            createdAt = System.currentTimeMillis(),
+            subfolder = subfolder
         )
         historyManager.upsert(record)
-        Log.i(TAG, "enqueueDownload: new record=${record.id} url=$url file=$fileName")
+        Log.i(TAG, "enqueueDownload: new record=${record.id} url=$url file=$fileName subfolder=$subfolder")
         // 用户点下载后的即时反馈（连续入队会在 DownloadFeedback 里合并成一条）
         feedback.started(record.fileName)
 
         launchDownload(record)
         record.id
     }
+
+    /**
+     * 「按作品分文件夹存放」：把作品名解析成下载目录下的唯一子目录名。
+     *
+     * - 统一目录存放（设置关闭）或作品名为空 → null，行为与原版完全一致；
+     * - 同一次下载动作（同一作品的一批文件，短时间连续入队）复用同一个已解析目录，
+     *   避免一批文件被逐个编号成 `作品名`、`作品名(1)`、`作品名(2)`……；
+     * - 重新下载同一作品（新的下载动作）→ 再次查现存目录解析出新编号，
+     *   即「下载一个作品创建一个，重名加 (1)(2)(3)……」。
+     */
+    private suspend fun resolveBatchSubfolder(title: String?): String? {
+        if (!settingsManager.isPerPostSubfolderEnabled()) return null
+        if (title.isNullOrBlank()) return null
+        return withContext(Dispatchers.IO) {
+            subfolderResolveMutex.withLock {
+                val now = System.currentTimeMillis()
+                recentSubfolders.entries.removeAll { now - it.value.second > SUBFOLDER_BATCH_REUSE_MS }
+                recentSubfolders[title]?.let { (name, ts) ->
+                    recentSubfolders[title] = name to now
+                    return@withContext name
+                }
+                val unique = downloadRepository.resolveUniqueSubfolderName(title)
+                recentSubfolders[title] = unique to now
+                unique
+            }
+        }
+    }
+
+    /** 同批入队复用窗口：同一作品名在该时间内连续入队视为同一次下载动作。 */
+    private val SUBFOLDER_BATCH_REUSE_MS = 10_000L
+
+    /** 同批复用表：作品名 → (已解析目录名, 最近入队时间)。 */
+    private val recentSubfolders = ConcurrentHashMap<String, Pair<String, Long>>()
+    private val subfolderResolveMutex = Mutex()
 
     /**
      * 原子启动一个下载协程：同一 record.id 同时只允许一个活跃 job。
@@ -475,7 +520,8 @@ class DownloadCenter @Inject constructor(
             else -> DownloadRepository.DownloadType.ATTACHMENT
         }
         val target = DownloadRepository.DownloadTarget(repoType, fileName, mimeType)
-        val opened = downloadRepository.openDownloadStream(target)
+        // 「按作品分文件夹存放」：写入记录解析出的子目录（重试沿用同一目录，不重复编号）
+        val opened = downloadRepository.openDownloadStream(target, record.subfolder)
 
         try {
             // 使用 HttpDownloadManager 流式下载（BUG-005：已替换 okdownload）。

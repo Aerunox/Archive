@@ -50,6 +50,16 @@ object Fmt {
     }
 
     /**
+     * 收藏作者网格卡片用的短时间格式：`MM-dd HH:mm`（如 `12-24 18:35`）。
+     * 解析失败或为空时返回 null（调用方不显示该行）。
+     */
+    fun shortDateTime(iso: String?): String? {
+        if (iso.isNullOrBlank()) return null
+        val time = isoToLocalDateTime(iso) ?: return null
+        return time.format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
+    }
+
+    /**
      * ISO 时间 → 设备本地时间。
      *
      * 带 `Z` / `±hh:mm` 的绝对时间必须换算到设备时区（`atZoneSameInstant`），

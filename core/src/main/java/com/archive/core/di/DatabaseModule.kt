@@ -37,7 +37,8 @@ object DatabaseModule {
                 PawchiveDatabase.MIGRATION_5_6,
                 PawchiveDatabase.MIGRATION_6_7,
             PawchiveDatabase.MIGRATION_7_8,
-            PawchiveDatabase.MIGRATION_8_9
+            PawchiveDatabase.MIGRATION_8_9,
+            PawchiveDatabase.MIGRATION_9_10
             )
             .build()
     }

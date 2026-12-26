@@ -35,6 +35,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        applyHighRefreshRate()
         openContentUpdates.value = intent?.getBooleanExtra(
             ContentUpdateConstants.EXTRA_OPEN_CONTENT_UPDATES,
             false,
@@ -48,6 +49,28 @@ class MainActivity : ComponentActivity() {
                     intent?.removeExtra(ContentUpdateConstants.EXTRA_OPEN_CONTENT_UPDATES)
                 },
             )
+        }
+    }
+
+    /**
+     * 请求设备支持的**最高屏幕刷新率（上限 120Hz）**：全局所有滑动、退出、
+     * 转场动画统一跑在 120Hz 档（列表 / 网格 / 播放器 / 查看器一律生效）。
+     * 只在与当前物理分辨率相同的显示模式里挑选（避免触发分辨率切换）；
+     * 设备不支持时不动系统默认，回落系统刷新策略。
+     */
+    private fun applyHighRefreshRate() {
+        try {
+            val display = this@MainActivity.display ?: return
+            val current = display.mode
+            val best = display.supportedModes
+                .filter { it.physicalWidth == current.physicalWidth && it.physicalHeight == current.physicalHeight }
+                .filter { it.refreshRate <= 120.5f }
+                .maxByOrNull { it.refreshRate } ?: return
+            if (best.modeId != current.modeId) {
+                window.attributes = window.attributes.apply { preferredDisplayModeId = best.modeId }
+            }
+        } catch (_: Exception) {
+            // 刷新率请求失败不影响启动
         }
     }
 

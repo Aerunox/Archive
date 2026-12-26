@@ -6,6 +6,8 @@ import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
@@ -15,6 +17,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
@@ -34,6 +37,8 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -43,6 +48,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -74,6 +80,8 @@ import com.archive.app.ui.theme.LocalBlurThumbnails
 import com.archive.app.ui.theme.LocalPurrColors
 import com.archive.app.util.BlurTransformation
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 /**
  * 媒体源工厂：所有请求（含 HLS 的 m3u8 与分片）都走带会话与 Cloudflare 凭据的
@@ -214,6 +222,10 @@ internal fun ViewerVideoPane(
     /** 是否处于全屏播放（由调用方持有状态：全屏时要同时收起查看器的顶栏）。 */
     fullscreen: Boolean = false,
     onToggleFullscreen: () -> Unit = {},
+    /** 从上往下滑动退出：跟手位移（像素），由调用方翻译整屏并决定松手后是否关闭。 */
+    onExitDrag: (Float) -> Unit = {},
+    /** 下滑松手：带向下速度（px/s），由调用方按位移 / 轻甩决定关闭或回弹。 */
+    onExitRelease: (Float) -> Unit = {},
 ) {
     // 非当前页不持有播放器：给首帧（mp4）或黑底（HLS）占位，落定成当前页后才创建
     if (!active) {
@@ -298,6 +310,20 @@ internal fun ViewerVideoPane(
         }
     }
 
+    // 手势反馈气泡（双击快进快退 / 暂停继续 / 长按 2x）
+    var feedback by remember { mutableStateOf<String?>(null) }
+    // 长按 2x 进行中：提示文字常驻，直到松手才消失（不参与 700ms 自动清除）
+    var boostActive by remember { mutableStateOf(false) }
+    LaunchedEffect(feedback, boostActive) {
+        if (feedback != null && !boostActive) {
+            delay(700)
+            if (!boostActive) feedback = null
+        }
+    }
+    // 长按结束恢复到菜单里选的倍速档位（speed 变化后 pointerInput 闭包里也要拿到新值）
+    val currentSpeed by rememberUpdatedState(speed)
+    val scope = rememberCoroutineScope()
+
     Box(
         modifier
             .fillMaxSize()
@@ -372,7 +398,101 @@ internal fun ViewerVideoPane(
                 Box(
                     Modifier
                         .fillMaxWidth()
-                        .weight(1f),
+                        .weight(1f)
+                        // 手势：双击左/右 ±10 秒、双击中间暂停/继续、长按 2x、下滑退出。
+                        // 不加横向拖动检测 —— 翻页切换交给查看器的 HorizontalPager。
+                        .pointerInput(player) {
+                            detectTapGestures(
+                                onDoubleTap = { offset ->
+                                    val w = size.width
+                                    val dur = duration
+                                    when {
+                                        // 双击左侧 = 后退 10 秒
+                                        offset.x < w / 3f -> {
+                                            player.seekTo((player.currentPosition - 10_000L).coerceAtLeast(0L))
+                                            feedback = "后退 10 秒"
+                                        }
+                                        // 双击右侧 = 前进 10 秒
+                                        offset.x > w * 2f / 3f -> {
+                                            player.seekTo(
+                                                (player.currentPosition + 10_000L)
+                                                    .let { if (dur > 0) it.coerceAtMost(dur) else it },
+                                            )
+                                            feedback = "快进 10 秒"
+                                        }
+                                        // 双击中间 = 暂停 / 继续（不弹文字，中央三角显示状态）
+                                        else -> {
+                                            if (player.isPlaying) player.pause() else player.play()
+                                        }
+                                    }
+                                },
+                                onPress = {
+                                    // 长按 = 2 倍速，持续到松开才恢复菜单里选的档位；
+                                    // 「2x 倍速播放」提示在整个按住期间一直显示，松手才消失
+                                    val boostJob = scope.launch {
+                                        delay(350)
+                                        boostActive = true
+                                        player.setPlaybackSpeed(2f)
+                                    }
+                                    try {
+                                        awaitRelease()
+                                    } finally {
+                                        boostJob.cancel()
+                                        boostActive = false
+                                        player.setPlaybackSpeed(currentSpeed)
+                                    }
+                                },
+                            )
+                        }
+                        .pointerInput(Unit) {
+                            // 从上往下滑动退出视频播放；横向为主时完全不消费，交给查看器翻页
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false)
+                                val slop = viewConfiguration.touchSlop
+                                var mode = 0 // 0 未定 / 1 下滑退出 / -1 放弃
+                                var velY = 0f
+                                var lastT = 0L
+                                var lastY = 0f
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                    val dx = change.position.x - down.position.x
+                                    val dy = change.position.y - down.position.y
+                                    if (mode == 0) {
+                                        if (abs(dx) > slop && abs(dx) > abs(dy)) {
+                                            mode = -1
+                                            break
+                                        }
+                                        if (abs(dy) > slop && abs(dy) > abs(dx)) {
+                                            if (dy > 0f) {
+                                                mode = 1
+                                                lastT = change.uptimeMillis
+                                                lastY = change.position.y
+                                            } else {
+                                                mode = -1
+                                            }
+                                        } else {
+                                            if (!change.pressed) break
+                                            continue
+                                        }
+                                    }
+                                    if (!change.pressed) break
+                                    if (mode == 1) {
+                                        val dt = change.uptimeMillis - lastT
+                                        if (dt > 0) {
+                                            val inst = (change.position.y - lastY) * 1000f / dt
+                                            velY = if (velY == 0f) inst else velY * 0.6f + inst * 0.4f
+                                            lastT = change.uptimeMillis
+                                            lastY = change.position.y
+                                        }
+                                        change.consume()
+                                        // 跟手：整屏按手指位移向下平移；阈值与回弹动画由调用方处理
+                                        onExitDrag(dy.coerceAtLeast(0f))
+                                    }
+                                }
+                                if (mode == 1) onExitRelease(velY.coerceAtLeast(0f))
+                            }
+                        },
                     contentAlignment = Alignment.Center,
                 ) {
                     AndroidView(
@@ -389,6 +509,40 @@ internal fun ViewerVideoPane(
                     )
                     if (buffering) {
                         AppSpinner(size = 36.dp, strokeWidth = 3.dp, color = Color.White)
+                    }
+                    // 暂停时中央播放三角（纯标志，不拦截手势：双击中间切换播放 / 暂停）
+                    if (!isPlaying && !buffering) {
+                        Box(
+                            Modifier
+                                .size(64.dp)
+                                .clip(CircleShape)
+                                .background(Color.Black.copy(alpha = 0.45f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = LucideIcons.play,
+                                contentDescription = "已暂停",
+                                tint = Color.White,
+                                modifier = Modifier.size(32.dp),
+                            )
+                        }
+                    }
+                    // 手势反馈气泡（长按 2x 时文字常驻直到松手）；
+                    // 2 倍速提示上移约 1/4 屏高，避免和画面中心撞在一起
+                    val screenQuarter = LocalConfiguration.current.screenHeightDp.dp * 0.25f
+                    val feedbackOffsetY = if (boostActive) -screenQuarter else 0.dp
+                    (if (boostActive) "2x 倍速播放" else feedback)?.let { text ->
+                        Text(
+                            text,
+                            color = Color.White,
+                            fontSize = 14.sp,
+                            fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                            modifier = Modifier
+                                .offset(y = feedbackOffsetY)
+                                .clip(RoundedCornerShape(20.dp))
+                                .background(Color.Black.copy(alpha = 0.6f))
+                                .padding(horizontal = 16.dp, vertical = 8.dp),
+                        )
                     }
                 }
 

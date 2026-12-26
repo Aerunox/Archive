@@ -285,13 +285,16 @@ fun ArchiveRoot(
         val blocking = remember { androidx.compose.runtime.mutableStateOf(false) }
         val selectionScope = androidx.compose.runtime.rememberCoroutineScope()
 
-        // 多选模式下按返回键＝退出多选，而不是退出页面
-        androidx.activity.compose.BackHandler(enabled = selection.active) { selection.clear() }
-
         // 退出二次确认：只在导航栈根（一级标签页）接管系统返回。
         // 二级页面不接管，照常交给 NavHost 出栈，返回手势与箭头不受影响；
-        // 多选态由上面那条 BackHandler 优先处理（两条 enabled 互斥）。
+        // 多选态由 NavHost 之后注册的 BackHandler 优先处理（两条 enabled 互斥）。
         val currentBackStackEntry by navController.currentBackStackEntryAsState()
+        // 导航栈切换（返回箭头 / 系统返回 / 跳转到其他页面）时清空根组件共享的多选状态：
+        // 多选状态放在根上，此前退出页面并不会清掉它，「已选 N 项」操作条会残留到上一页，
+        // 只能手动点「取消」才能关闭。以 back stack entry 为准，页面内长按与选中不受影响。
+        androidx.compose.runtime.LaunchedEffect(currentBackStackEntry?.id) {
+            if (selection.active) selection.clear()
+        }
         val atAppRoot = currentBackStackEntry?.destination?.route ==
             com.archive.app.ui.navigation.Routes.MAIN
         val lastExitAttemptAt = remember { androidx.compose.runtime.mutableLongStateOf(0L) }
@@ -375,6 +378,11 @@ fun ArchiveRoot(
                             openContentUpdates = openContentUpdates,
                             onOpenContentUpdatesHandled = onOpenContentUpdatesHandled,
                         )
+                        // 注册在 NavHost 之后：返回键按后注册优先，多选态下先退出多选，
+                        // 而不是直接弹掉页面（否则选项条会残留到上一个页面）
+                        androidx.activity.compose.BackHandler(enabled = selection.active) {
+                            selection.clear()
+                        }
                     }
                 }
                 // 多选操作条浮在最上层：已选 N 项 +「屏蔽作者」/「屏蔽帖子」+「取消」

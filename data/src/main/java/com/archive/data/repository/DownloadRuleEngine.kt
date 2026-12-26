@@ -87,32 +87,42 @@ class DownloadRuleEngine @Inject constructor(
         }
 
         val recordIds = mutableListOf<String>()
-        for ((name, path, previewOnly) in files) {
-            val type = detectType(name) ?: continue
+        // 序号 = 该文件在作品内的网站排序（主文件 + 附件的既定顺序，1 起算），
+        // 「文件顺序」命名格式（作品名(1)、作品名(2)……）用它编号
+        files.forEachIndexed { index, (name, path, previewOnly) ->
+            val type = detectType(name) ?: return@forEachIndexed
             val matched = rules.any { rule ->
                 (rule.creatorId == null || rule.creatorId == post.user) &&
                     (rule.service == null || rule.service == post.service) &&
                     ruleMatchesFileType(rule.fileType, type)
             }
-            if (!matched) continue
+            if (!matched) return@forEachIndexed
 
             val url = buildFileUrl(path)
             // path 缺失（数据残缺帖：只有 name 没有 path）时 URL 为空串，入队后
             // Request.Builder().url("") 必抛异常，只会留下一条晦涩的失败记录——直接跳过。
-            if (url.isBlank()) continue
+            if (url.isBlank()) return@forEachIndexed
             // preview_only：站点仅收录预览、原图未导入，直接下载必 404（FEAT-PREVIEW-ONLY-SKIP）。
             // 跳过下载、落一条带原因的记录，站点补齐后在下载中心重试即可。
             if (previewOnly == true) {
                 recordIds.add(
                     downloadEnqueuer.enqueuePreviewOnlySkipped(url, name, guessMimeType(name), type)
                 )
-                continue
+                return@forEachIndexed
             }
+            val postTitle = post.title?.takeIf { it.isNotBlank() }
+            val orderIndex = index + 1
             val recordId = when (type) {
-                DownloadType.IMAGE -> downloadEnqueuer.enqueueImageDownload(url, name)
-                DownloadType.VIDEO -> downloadEnqueuer.enqueueVideoDownload(url, name)
+                DownloadType.IMAGE ->
+                    downloadEnqueuer.enqueueImageDownload(url, name, subfolderName = postTitle, orderIndex = orderIndex)
+                DownloadType.VIDEO ->
+                    downloadEnqueuer.enqueueVideoDownload(url, name, subfolderName = postTitle, orderIndex = orderIndex)
                 DownloadType.ATTACHMENT ->
-                    downloadEnqueuer.enqueueAttachmentDownload(url, name, guessMimeType(name))
+                    downloadEnqueuer.enqueueAttachmentDownload(
+                        url, name, guessMimeType(name),
+                        subfolderName = postTitle,
+                        orderIndex = orderIndex,
+                    )
             }
             recordIds.add(recordId)
         }

@@ -37,6 +37,8 @@ import androidx.paging.PagingData
 import androidx.paging.cachedIn
 import androidx.paging.compose.collectAsLazyPagingItems
 import androidx.paging.compose.itemKey
+import com.archive.app.data.CreatorRef
+import com.archive.app.data.CreatorSequenceStore
 import com.archive.app.data.SettingsRepository
 import com.archive.app.data.local.CreatorEntity
 import com.archive.app.data.repo.CreatorRepository
@@ -88,7 +90,13 @@ import com.archive.app.util.readClipboardText
 class CreatorsViewModel @Inject constructor(
     private val creatorRepository: CreatorRepository,
     private val settingsRepository: SettingsRepository,
+    private val creatorSequenceStore: CreatorSequenceStore,
 ) : ViewModel() {
+
+    /** 保存当前发现页作者顺序快照，供作者页左右滑动沿同一顺序切换。 */
+    fun saveCreatorSequence(key: String, creators: List<CreatorEntity>) {
+        creatorSequenceStore.put(key, creators.map { CreatorRef(it.service, it.id) })
+    }
 
     val service = MutableStateFlow<String?>(null)
     val query = MutableStateFlow("")
@@ -379,6 +387,20 @@ fun CreatorsScreen(
     val bottomBarState = LocalBottomBarScrollState.current
     val scrollToTop = rememberListScrollToTopState(listState, onReachTop = { bottomBarState?.show() })
 
+    // 点击进入作者页时保存当前发现页（含筛选/排序）的作者顺序快照，
+    // 作者页左右滑动就沿这份顺序切上一位 / 下一位作者。
+    fun openCreator(entity: CreatorEntity) {
+        val snapshot = items.itemSnapshotList.items.filterNotNull()
+        val refs = snapshot.map { CreatorRef(it.service, it.id) }
+        val pos = refs.indexOfFirst { it.service == entity.service && it.id == entity.id }
+        if (pos >= 0) {
+            viewModel.saveCreatorSequence("discover", snapshot)
+            navController.navigate(Routes.creator(entity.service, entity.id, "discover", pos))
+        } else {
+            navController.navigate(Routes.creator(entity.service, entity.id))
+        }
+    }
+
     AppScaffold(
         // 不接可折叠大标题：折叠栏会让顶栏高度随滚动变化、contentPadding 跟着变，
         // 列表反复重新测量；下拉刷新后数据整体重建时这一步会叠加成明显卡顿。
@@ -552,11 +574,7 @@ fun CreatorsScreen(
                                         chevronRotation = chevronRotation,
                                         // 一步直达：点击作者行直接进作者主页；
                                         // ID / 收藏数等详情改为长按行展开，不再挡在中间
-                                        onClick = {
-                                            navController.navigate(
-                                                Routes.creator(creator.service, creator.id),
-                                            )
-                                        },
+                                        onClick = { openCreator(creator) },
                                         onLongClick = {
                                             expandedCreatorKey = if (expanded) null else itemKey
                                         },
@@ -590,11 +608,7 @@ fun CreatorsScreen(
                                             }
                                             AppButton(
                                                 "查看主页",
-                                                {
-                                                    navController.navigate(
-                                                        Routes.creator(creator.service, creator.id),
-                                                    )
-                                                },
+                                                { openCreator(creator) },
                                                 primary = false,
                                             )
                                         }

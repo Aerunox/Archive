@@ -26,7 +26,7 @@ import com.archive.core.model.PendingFavoriteActionEntity
         ContentUpdateEntity::class,
         PendingFavoriteActionEntity::class
     ],
-    version = 9,
+    version = 10,
     exportSchema = false
 )
 abstract class PawchiveDatabase : RoomDatabase() {
@@ -224,6 +224,17 @@ abstract class PawchiveDatabase : RoomDatabase() {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("DROP TABLE IF EXISTS offline_archives_fts")
                 db.execSQL("DROP TABLE IF EXISTS offline_archives")
+            }
+        }
+
+        /**
+         * v9 → v10（下载「按作品分文件夹存放」）：下载记录新增 subfolder 列。
+         * 统一目录存放（默认）为 null；按作品分文件夹时记录归属的子目录名，
+         * 既有记录缺省 null，语义为"直接放下载目录"，行为与升级前一致。
+         */
+        val MIGRATION_9_10 = object : Migration(9, 10) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE download_records ADD COLUMN subfolder TEXT")
             }
         }
     }

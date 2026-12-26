@@ -208,6 +208,27 @@ object LucideIcons {
             ),
         ).also { _download = it }
 
+    private var _image: ImageVector? = null
+    val image: ImageVector
+        get() = _image ?: stroke(
+            name = "image",
+            paths = listOf(
+            "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z",
+            "M 9,9 m -2,0 a 2,2 0 1,0 4,0 a 2,2 0 1,0 -4,0",
+            "m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21",
+            ),
+        ).also { _image = it }
+
+    private var _clock: ImageVector? = null
+    val clock: ImageVector
+        get() = _clock ?: stroke(
+            name = "clock",
+            paths = listOf(
+            "M 12,12 m -10,0 a 10,10 0 1,0 20,0 a 10,10 0 1,0 -20,0",
+            "M12 6v6l4 2",
+            ),
+        ).also { _clock = it }
+
     private var _tasks: ImageVector? = null
     val tasks: ImageVector
         get() = _tasks ?: stroke(
@@ -445,6 +466,77 @@ object LucideIcons {
             "M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2",
             ),
         ).also { _copy = it }
+
+    private var _lock: ImageVector? = null
+    val lock: ImageVector
+        get() = _lock ?: stroke(
+            name = "lock",
+            paths = listOf(
+            "M5 11h14a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2z",
+            "M7 11V7a5 5 0 0 1 10 0v4",
+            ),
+        ).also { _lock = it }
+
+    private var _eye: ImageVector? = null
+    val eye: ImageVector
+        get() = _eye ?: stroke(
+            name = "eye",
+            paths = listOf(
+            "M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z",
+            "M 9,12 a 3,3 0 1,0 6,0 a 3,3 0 1,0 -6,0",
+            ),
+        ).also { _eye = it }
+
+    private var _eyeOff: ImageVector? = null
+    val eyeOff: ImageVector
+        get() = _eyeOff ?: stroke(
+            name = "eye-off",
+            paths = listOf(
+            "M9.88 9.88a3 3 0 1 0 4.24 4.24",
+            "M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68",
+            "M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61",
+            "m2 2 20 20",
+            ),
+        ).also { _eyeOff = it }
+
+    private var _volume: ImageVector? = null
+    val volume: ImageVector
+        get() = _volume ?: stroke(
+            name = "volume",
+            paths = listOf(
+            "M11 5 6 9H2v6h4l5 4z",
+            "M15.54 8.46a5 5 0 0 1 0 7.07",
+            "M19.07 4.93a10 10 0 0 1 0 14.14",
+            ),
+        ).also { _volume = it }
+
+    private var _sun: ImageVector? = null
+    val sun: ImageVector
+        get() = _sun ?: stroke(
+            name = "sun",
+            paths = listOf(
+            "M 8,12 a 4,4 0 1,0 8,0 a 4,4 0 1,0 -8,0",
+            "M12 2v2",
+            "M12 20v2",
+            "M4.93 4.93l1.41 1.41",
+            "M17.66 17.66l1.41 1.41",
+            "M2 12h2",
+            "M20 12h2",
+            "M6.34 17.66l-1.41 1.41",
+            "M19.07 4.93l-1.41 1.41",
+            ),
+        ).also { _sun = it }
+
+    private var _archive: ImageVector? = null
+    val archive: ImageVector
+        get() = _archive ?: stroke(
+            name = "archive",
+            paths = listOf(
+            "M3 4a1 1 0 0 1 1-1h16a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z",
+            "M4 9v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9",
+            "M10 13h4",
+            ),
+        ).also { _archive = it }
 
     private var _favoritesFill: ImageVector? = null
     val favoritesFill: ImageVector

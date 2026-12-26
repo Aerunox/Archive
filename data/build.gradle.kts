@@ -54,6 +54,9 @@ dependencies {
     // SAF DocumentFile - CacheRepository / DownloadRepository 目录操作
     implementation("androidx.documentfile:documentfile:1.0.1")
 
+    // zip4j - 下载中心压缩包预览/解压（支持密码 zip，纯 Java 无 SO）
+    implementation("net.lingala.zip4j:zip4j:2.11.5")
+
     // Coil 2 - AppCacheCleaner/CacheRepository 统计与清理图片缓存（与 app 层 Coil3 共存）
     implementation("io.coil-kt:coil:2.6.0")
 

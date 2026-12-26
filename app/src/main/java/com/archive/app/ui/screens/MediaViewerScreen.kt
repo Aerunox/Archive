@@ -6,10 +6,15 @@ import android.content.Context
 import android.content.Intent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
+import android.widget.Toast
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
@@ -46,6 +51,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -91,6 +97,7 @@ import com.archive.app.ui.design.AppLoading
 import com.archive.app.ui.design.AppSmallTitle
 import com.archive.app.ui.design.AppSpinner
 import com.archive.app.ui.design.lucide.LucideIcons
+import com.archive.app.ui.navigation.Routes
 import com.archive.app.ui.theme.LocalPurrColors
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
@@ -103,12 +110,14 @@ import kotlinx.coroutines.withContext
 import net.engawapg.lib.zoomable.rememberZoomState
 import net.engawapg.lib.zoomable.zoomable
 import okhttp3.Request
+import kotlin.math.abs
 
 @HiltViewModel
 class ViewerViewModel @Inject constructor(
     savedStateHandle: SavedStateHandle,
     private val postRepository: PostRepository,
     private val downloadEnqueuer: DownloadEnqueuer,
+    private val downloadRepository: com.archive.data.repository.DownloadRepository,
     private val ocr: OcrService,
     private val vision: com.archive.app.data.VisionClient,
     private val translationSettings: com.archive.app.data.TranslationSettingsRepository,
@@ -169,12 +178,20 @@ class ViewerViewModel @Inject constructor(
         val ext = name.substringAfterLast('.', "").lowercase()
         viewModelScope.launch {
             runCatching {
+                // 「按作品分文件夹存放」：以作品标题归档；统一目录存放时由 DownloadCenter 忽略
+                val subfolder = detail.value?.title?.takeIf { it.isNotBlank() }
+                // 「文件顺序」命名格式：该文件在作品内的网站排序（主文件 + 附件，1 起算）
+                val ordered = detail.value?.let { listOfNotNull(it.file) + it.attachments } ?: emptyList()
+                val orderIndex = ordered.indexOfFirst { it.path != null && it.path == attachment.path }
+                    .takeIf { it >= 0 }?.plus(1)
                 when (item) {
                     is ViewerMedia.Image ->
                         downloadEnqueuer.enqueueImageDownload(
                             url,
                             name,
                             if (ext in IMAGE_EXTS) "image/$ext" else "application/octet-stream",
+                            subfolder,
+                            orderIndex,
                         )
 
                     is ViewerMedia.Video ->
@@ -182,9 +199,65 @@ class ViewerViewModel @Inject constructor(
                             url,
                             name,
                             if (ext in VIDEO_EXTS) "video/$ext" else "video/mp4",
+                            subfolder,
+                            orderIndex,
                         )
                 }
             }
+        }
+    }
+
+    /** 「保存到相册」操作结果提示（Toast 文案；null = 无提示）。 */
+    val galleryMessage = MutableStateFlow<String?>(null)
+
+    /**
+     * 「保存到相册」：自动加载当前查看媒体的原图/原文件，
+     * 直接写入系统相册（MediaStore，Pictures/Pawchive 或 Movies/Pawchive），
+     * **不走** SAF 下载目录与「是否建子文件夹」设置。图片与视频都支持。
+     */
+    fun saveToGallery(item: ViewerMedia, baseUrl: String) {
+        val attachment = item.attachment
+        val url = UrlProvider.downloadUrl(baseUrl, attachment.path, attachment.tempDownloadUrl)
+        if (url == null) {
+            galleryMessage.value = "保存到相册失败：无原文件地址"
+            return
+        }
+        val name = attachment.displayName()
+        viewModelScope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    val request = Request.Builder().url(url).build()
+                    ApiClient.sharedOkHttpClient.newCall(request).execute().use { resp ->
+                        if (!resp.isSuccessful) throw Exception("HTTP ${resp.code}")
+                        val ext = name.substringAfterLast('.', "").lowercase()
+                        val mime = resp.header("Content-Type")?.substringBefore(';')
+                            ?.takeIf { it.startsWith("image/") || it.startsWith("video/") }
+                            ?: when (item) {
+                                is ViewerMedia.Image ->
+                                    if (ext in IMAGE_EXTS) "image/$ext" else "image/jpeg"
+                                is ViewerMedia.Video ->
+                                    if (ext in VIDEO_EXTS) "video/$ext" else "video/mp4"
+                            }
+                        // 文件名同样按「文件命名格式」设置转换
+                        val ordered = detail.value?.let { listOfNotNull(it.file) + it.attachments } ?: emptyList()
+                        val orderIndex = ordered.indexOfFirst { it.path != null && it.path == attachment.path }
+                            .takeIf { it >= 0 }?.plus(1)
+                        val postTitle = detail.value?.title?.takeIf { it.isNotBlank() }
+                        val finalName = downloadRepository.formatFileName(name, postTitle, orderIndex)
+                        val target = downloadRepository.openGalleryStream(finalName, mime)
+                        try {
+                            resp.body?.byteStream()?.use { input ->
+                                target.outputStream.use { output -> input.copyTo(output) }
+                            } ?: throw Exception("empty body")
+                        } catch (e: Exception) {
+                            downloadRepository.abandonDownload(target.uri, target.isSaf)
+                            throw e
+                        }
+                        downloadRepository.finalizeDownload(target.uri)
+                    }
+                }
+            }.onSuccess { galleryMessage.value = "已保存到相册" }
+                .onFailure { galleryMessage.value = "保存到相册失败：${it.message ?: "未知错误"}" }
         }
     }
 
@@ -265,8 +338,56 @@ fun MediaViewerScreen(
     val detail by viewModel.detail.collectAsStateWithLifecycle()
     val error by viewModel.error.collectAsStateWithLifecycle()
     val settings = LocalAppSettings.current
+    val context = LocalContext.current
 
-    Box(Modifier.fillMaxSize().background(Color.Black)) {
+    // 下滑退出：整屏（顶栏 + 分页内容）跟手向下平移，松手超过 1/5 屏高即关闭。
+    // 退出时整屏已经滑出屏幕，通常的横向 pop 转场会再滑一次 —— 用 KEY_VERTICAL_DISMISS
+    // 告诉 NavHost 这次只做淡入衔接，动画方向始终是「从上往下」。
+    val exitOffset = remember { mutableFloatStateOf(0f) }
+    var viewerHeight by remember { mutableIntStateOf(0) }
+    var exitClosing by remember { mutableStateOf(false) }
+    val exitScope = rememberCoroutineScope()
+
+    fun dragExit(dy: Float) {
+        if (exitClosing) return
+        val max = viewerHeight.toFloat().coerceAtLeast(1f)
+        exitOffset.floatValue = dy.coerceIn(0f, max)
+    }
+
+    fun releaseExit(velocityY: Float) {
+        if (exitClosing) return
+        val max = viewerHeight.toFloat().coerceAtLeast(1f)
+        // 轻轻往下一滑就退出：位移超过 1/16 屏高，或短距离但下滑速度够快（轻甩）即关闭
+        val quickFlick = velocityY > 650f && exitOffset.floatValue > max * 0.012f
+        if (exitOffset.floatValue > max * 0.06f || quickFlick) {
+            exitClosing = true
+            exitScope.launch {
+                Animatable(exitOffset.floatValue).animateTo(max, tween(180)) {
+                    exitOffset.floatValue = value
+                }
+                navController.currentBackStackEntry?.savedStateHandle
+                    ?.set(Routes.KEY_VERTICAL_DISMISS, true)
+                navController.popBackStack()
+            }
+        } else {
+            exitScope.launch {
+                Animatable(exitOffset.floatValue).animateTo(0f, tween(220)) {
+                    exitOffset.floatValue = value
+                }
+            }
+        }
+    }
+
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+            .onSizeChanged { viewerHeight = it.height }
+            .graphicsLayer {
+                translationY = exitOffset.floatValue
+                alpha = 1f - (exitOffset.floatValue / viewerHeight.coerceAtLeast(1).toFloat()) * 0.35f
+            },
+    ) {
         val post = detail
         when {
             error != null -> Text(
@@ -288,6 +409,14 @@ fun MediaViewerScreen(
                         modifier = Modifier.align(Alignment.Center).padding(24.dp),
                     )
                 } else {
+                    // 「保存到相册」结果 Toast（查看器层弹出，弹出即清空）
+                    val galleryMessage by viewModel.galleryMessage.collectAsStateWithLifecycle()
+                    LaunchedEffect(galleryMessage) {
+                        galleryMessage?.let {
+                            Toast.makeText(context, it, Toast.LENGTH_SHORT).show()
+                            viewModel.galleryMessage.value = null
+                        }
+                    }
                     MediaViewer(
                         items = items,
                         initialIndex = initialIndex,
@@ -295,9 +424,12 @@ fun MediaViewerScreen(
                         onClose = { navController.popBackStack() },
                         probeOriginalSize = viewModel::probeOriginalSize,
                         onDownload = { viewModel.download(it, settings.baseUrl) },
+                        onSaveToGallery = { viewModel.saveToGallery(it, settings.baseUrl) },
                         onRecognizeText = viewModel::recognizeText,
                         onSummarizeImage = viewModel::summarizeImage,
                         onAskImage = viewModel::askImage,
+                        onVerticalDrag = { dy -> dragExit(dy) },
+                        onVerticalRelease = { vy -> releaseExit(vy) },
                     )
                 }
             }
@@ -314,9 +446,12 @@ private fun BoxScope.MediaViewer(
     onClose: () -> Unit,
     probeOriginalSize: suspend (String) -> Long?,
     onDownload: (ViewerMedia) -> Unit,
+    onSaveToGallery: (ViewerMedia) -> Unit,
     onRecognizeText: suspend (String) -> List<String>,
     onSummarizeImage: suspend (String) -> String,
     onAskImage: suspend (String, List<com.archive.app.data.AiTurn>, String) -> String,
+    onVerticalDrag: (Float) -> Unit,
+    onVerticalRelease: (Float) -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -402,6 +537,8 @@ private fun BoxScope.MediaViewer(
                 onOriginalState = { if (page == pagerState.currentPage) originalState = it },
                 onLongPress = { showActions = true },
                 probeOriginalSize = probeOriginalSize,
+                onExitDrag = onVerticalDrag,
+                onExitRelease = onVerticalRelease,
                 modifier = band,
             )
 
@@ -411,6 +548,9 @@ private fun BoxScope.MediaViewer(
                 speed = speed,
                 fullscreen = videoFullscreen,
                 onToggleFullscreen = { videoFullscreen = !videoFullscreen },
+                // 从上往下滑动退出视频播放（跟手平移，阈值 1/5 屏高）
+                onExitDrag = onVerticalDrag,
+                onExitRelease = onVerticalRelease,
                 modifier = band,
             )
         }
@@ -489,6 +629,12 @@ private fun BoxScope.MediaViewer(
                 contentDescription = "媒体列表",
                 onClick = { showGrid = true },
             )
+            // 右下角相册图标：自动加载当前大图原图并直接存进系统相册
+            ViewerCircleButton(
+                icon = LucideIcons.image,
+                contentDescription = "保存到相册",
+                onClick = { currentItem?.let(onSaveToGallery) },
+            )
         }
     }
 
@@ -529,6 +675,7 @@ private fun BoxScope.MediaViewer(
             }
         },
         onDownload = { currentItem?.let(onDownload) },
+        onDownloadToGallery = { currentItem?.let(onSaveToGallery) },
         onShare = { shareText(context, currentUrl) },
     )
 
@@ -568,6 +715,7 @@ private fun VideoActionMenu(
     onDismiss: () -> Unit,
     onPickSpeed: (Float) -> Unit,
     onDownload: () -> Unit,
+    onDownloadToGallery: () -> Unit,
     onShare: () -> Unit,
 ) {
     if (!show) return
@@ -611,6 +759,11 @@ private fun VideoActionMenu(
             VideoMenuRow("下载视频", LucideIcons.download) {
                 onDismiss()
                 onDownload()
+            }
+            // 「下载视频」正下方：把当前视频原文件直接存进系统相册
+            VideoMenuRow("下载视频到相册", LucideIcons.image) {
+                onDismiss()
+                onDownloadToGallery()
             }
             AppDivider(Modifier.padding(vertical = 4.dp))
             AppSmallTitle("倍速播放", Modifier.padding(horizontal = 16.dp, vertical = 2.dp))
@@ -714,6 +867,8 @@ private fun ImagePage(
     onOriginalState: (OriginalState) -> Unit,
     onLongPress: () -> Unit,
     probeOriginalSize: suspend (String) -> Long?,
+    onExitDrag: (Float) -> Unit = {},
+    onExitRelease: (Float) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -758,6 +913,54 @@ private fun ImagePage(
             detectTapGestures(onLongPress = { onLongPress() })
         }
         .zoomable(zoomState)
+        // 未放大时单指下滑跟手退出（阈值由查看器统一判断）；横向与双指不消费，
+        // 分别交给分页器翻页与 zoomable 双指缩放/放大后平移
+        .pointerInput(imagePath) {
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                if (zoomState.scale > 1.01f) return@awaitEachGesture
+                var mode = 0
+                var velY = 0f
+                var lastT = 0L
+                var lastY = 0f
+                val slop = viewConfiguration.touchSlop
+                while (true) {
+                    val event = awaitPointerEvent()
+                    if (event.changes.count { it.pressed } > 1) break
+                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                    val dx = change.position.x - down.position.x
+                    val dy = change.position.y - down.position.y
+                    if (mode == 0) {
+                        if (abs(dx) > slop && abs(dx) > abs(dy)) break
+                        if (abs(dy) > slop && abs(dy) > abs(dx)) {
+                            if (dy > 0f) {
+                                mode = 1
+                                lastT = change.uptimeMillis
+                                lastY = change.position.y
+                            } else {
+                                break
+                            }
+                        } else {
+                            if (!change.pressed) break
+                            continue
+                        }
+                    }
+                    if (!change.pressed) break
+                    if (mode == 1) {
+                        val dt = change.uptimeMillis - lastT
+                        if (dt > 0) {
+                            val inst = (change.position.y - lastY) * 1000f / dt
+                            velY = if (velY == 0f) inst else velY * 0.6f + inst * 0.4f
+                            lastT = change.uptimeMillis
+                            lastY = change.position.y
+                        }
+                        change.consume()
+                        onExitDrag(dy.coerceAtLeast(0f))
+                    }
+                }
+                if (mode == 1) onExitRelease(velY.coerceAtLeast(0f))
+            }
+        }
 
     // 内缩（中段）与缩放/平移挂在同一层上，缩略图与原图**共用同一套变换**：
     // - 只给原图加 zoomable 时，放大后拖动会把下面那层没缩放的缩略图从边缘露出来；

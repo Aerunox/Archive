@@ -401,6 +401,28 @@ class SettingsManager @Inject constructor(@ApplicationContext context: Context) 
         write { it[KEY_POST_VIEW_GRID] = grid }
     }
 
+    /** 收藏页「作者」标签的方形网格 / 条形列表视图，独立于帖子视图持久化。 */
+    fun isCreatorViewGrid(): Boolean {
+        return read { it[KEY_CREATOR_VIEW_GRID] } ?: false
+    }
+
+    fun setCreatorViewGrid(grid: Boolean) {
+        write { it[KEY_CREATOR_VIEW_GRID] = grid }
+    }
+
+    /**
+     * 下载归档模式（设置 → 下载 →「是否建子文件夹」）：
+     * false = 统一目录存放（原行为，所有文件直接进下载目录）；
+     * true = 按作品分文件夹存放（每次下载作品时在下载目录下以作品名建子文件夹）。
+     */
+    fun isPerPostSubfolderEnabled(): Boolean {
+        return read { it[KEY_DOWNLOAD_SUBFOLDER_PER_POST] } ?: false
+    }
+
+    fun setPerPostSubfolder(enabled: Boolean) {
+        write { it[KEY_DOWNLOAD_SUBFOLDER_PER_POST] = enabled }
+    }
+
     /**
      * 收藏页优先显示的标签（0 = 帖子，1 = 作者）：跟随上次浏览的选择，
      * 下次进入收藏页（含冷启动）直接落在该标签上。
@@ -411,6 +433,26 @@ class SettingsManager @Inject constructor(@ApplicationContext context: Context) 
 
     fun setFavoritesInitialTab(tab: Int) {
         write { it[KEY_FAVORITES_INITIAL_TAB] = tab.coerceIn(0, 1) }
+    }
+
+    /**
+     * 收藏页帖子 / 作者排序模式（存 enum ordinal，default 传入兜底值）：
+     * 跟随上次选择固定，退出 / 返回收藏页后不重置回默认排序。
+     */
+    fun getPostSortMode(default: Int): Int {
+        return read { it[KEY_POST_SORT_MODE] } ?: default
+    }
+
+    fun setPostSortMode(value: Int) {
+        write { it[KEY_POST_SORT_MODE] = value }
+    }
+
+    fun getCreatorSortMode(default: Int): Int {
+        return read { it[KEY_CREATOR_SORT_MODE] } ?: default
+    }
+
+    fun setCreatorSortMode(value: Int) {
+        write { it[KEY_CREATOR_SORT_MODE] = value }
     }
 
     /**
@@ -861,7 +903,11 @@ class SettingsManager @Inject constructor(@ApplicationContext context: Context) 
         private val KEY_HIDE_BOOKMARKED_CREATORS = booleanPreferencesKey("hide_bookmarked_creators")
         private val KEY_DEDUPE_BY_CREATOR = booleanPreferencesKey("dedupe_by_creator")
         private val KEY_POST_VIEW_GRID = booleanPreferencesKey("post_view_grid")
+        private val KEY_CREATOR_VIEW_GRID = booleanPreferencesKey("creator_view_grid")
+        private val KEY_DOWNLOAD_SUBFOLDER_PER_POST = booleanPreferencesKey("download_subfolder_per_post")
         private val KEY_FAVORITES_INITIAL_TAB = intPreferencesKey("favorites_initial_tab")
+        private val KEY_POST_SORT_MODE = intPreferencesKey("post_sort_mode")
+        private val KEY_CREATOR_SORT_MODE = intPreferencesKey("creator_sort_mode")
         private val KEY_AUTO_SUBSCRIBE_ON_BOOKMARK = booleanPreferencesKey("auto_subscribe_on_bookmark")
         private val KEY_UI_SCALE = floatPreferencesKey("ui_scale")
         private val KEY_FONT_SCALE = floatPreferencesKey("font_scale")

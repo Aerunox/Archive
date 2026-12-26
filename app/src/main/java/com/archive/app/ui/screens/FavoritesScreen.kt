@@ -1,9 +1,13 @@
 package com.archive.app.ui.screens
 
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import kotlin.math.roundToInt
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -19,6 +23,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.unit.dp
@@ -36,12 +41,15 @@ import com.archive.app.data.remote.UrlProvider
 import com.archive.app.data.repo.LocalStore
 import com.archive.app.domain.Attachment
 import com.archive.app.domain.PostSummary
-import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyGridState
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import com.archive.app.ui.components.CreatorAvatar
 import com.archive.app.ui.components.ScrollToTopButton
 import com.archive.app.ui.components.ScrollToTopState
-import com.archive.app.ui.components.rememberListScrollToTopState
+import com.archive.app.ui.components.rememberGridScrollToTopState
+import com.archive.app.ui.components.postSelection
 import com.archive.app.ui.components.AppTabRow
 import com.archive.app.ui.components.PostCard
 import com.archive.app.ui.components.ThumbImage
@@ -81,6 +89,8 @@ import com.archive.app.util.Fmt
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.withFrameNanos
 import com.archive.app.util.PostSortMode
 import com.archive.app.util.sortedFor
 import com.archive.app.util.CreatorSortMode
@@ -91,6 +101,8 @@ import com.archive.app.ui.components.PostSortMenu
 import com.archive.app.ui.components.isPostSelectionActive
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -110,7 +122,24 @@ class FavoritesViewModel @Inject constructor(
     private val localStore: LocalStore,
     settingsRepository: SettingsRepository,
     private val settingsManager: com.archive.core.store.SettingsManager,
+    private val creatorSequenceStore: com.archive.app.data.CreatorSequenceStore,
 ) : ViewModel() {
+
+    /** 保存收藏作者列表顺序快照，供作者页左右滑动沿同一顺序切换。 */
+    fun saveCreatorSequence(key: String, creators: List<FavoriteCreator>) {
+        creatorSequenceStore.put(
+            key,
+            creators.map { com.archive.app.data.CreatorRef(it.service, it.id) },
+        )
+    }
+
+    /** 帖子流视图（方形网格 / 条形列表）：与首页、作者页共用同一偏好。 */
+    fun isPostViewGrid(): Boolean = settingsManager.isPostViewGrid()
+    fun setPostViewGrid(grid: Boolean) = settingsManager.setPostViewGrid(grid)
+
+    /** 收藏作者视图（方形网格 / 条形列表）：独立持久化。 */
+    fun isCreatorViewGrid(): Boolean = settingsManager.isCreatorViewGrid()
+    fun setCreatorViewGrid(grid: Boolean) = settingsManager.setCreatorViewGrid(grid)
 
     data class ListState<T>(
         val items: List<T> = emptyList(),
@@ -130,8 +159,14 @@ class FavoritesViewModel @Inject constructor(
     val posts = MutableStateFlow(ListState<FavoritePost>())
     val creators = MutableStateFlow(ListState<FavoriteCreator>())
 
-    /** 排序方式：只作用于**已加载**的收藏内容（站点接口没有排序参数）。 */
-    val sortMode = MutableStateFlow(PostSortMode.PUBLISHED_DESC)
+    /** 排序方式：只作用于**已加载**的收藏内容（站点接口没有排序参数）。
+     *  持久化到 DataStore：退出 / 返回收藏页后保持上次选择，不重置回默认。 */
+    val sortMode = MutableStateFlow(
+        PostSortMode.entries[
+            settingsManager.getPostSortMode(PostSortMode.PUBLISHED_DESC.ordinal)
+                .coerceIn(0, PostSortMode.entries.lastIndex),
+        ],
+    )
 
     /** 已加载的收藏帖子按当前排序方式排好序（渲染用；「加载更多」拿到的仍是云端顺序）。 */
     val sortedPosts: StateFlow<List<FavoritePost>> =
@@ -140,6 +175,7 @@ class FavoritesViewModel @Inject constructor(
 
     fun setSortMode(mode: PostSortMode) {
         sortMode.value = mode
+        settingsManager.setPostSortMode(mode.ordinal)
     }
 
     init {
@@ -295,11 +331,17 @@ class FavoritesViewModel @Inject constructor(
 
     fun setInitialTab(tab: Int) = settingsManager.setFavoritesInitialTab(tab)
 
-    /** 收藏作者的排序方式（收藏序号 / 更新时间）。 */
-    val creatorSortMode = MutableStateFlow(CreatorSortMode.UPDATED_DESC)
+    /** 收藏作者的排序方式（收藏序号 / 更新时间）。同样持久化，退出后不重置。 */
+    val creatorSortMode = MutableStateFlow(
+        CreatorSortMode.entries[
+            settingsManager.getCreatorSortMode(CreatorSortMode.UPDATED_DESC.ordinal)
+                .coerceIn(0, CreatorSortMode.entries.lastIndex),
+        ],
+    )
 
     fun setCreatorSort(mode: CreatorSortMode) {
         creatorSortMode.value = mode
+        settingsManager.setCreatorSortMode(mode.ordinal)
         creators.value = creators.value.copy(items = sortCreators(rawCreators, mode))
     }
 
@@ -386,11 +428,18 @@ fun FavoritesScreen(
     // 优先显示的标签跟随上次浏览的选择（持久化，冷启动也生效）
     var tab by rememberSaveable { mutableIntStateOf(viewModel.initialTab()) }
 
-    // 顶栏搜索：左上角放大镜进入搜索态，顶栏原位变成搜索栏过滤**已加载**的收藏作者；
-    // 点 ❌（或「取消」）清空关键词并退出搜索态，顶栏恢复原状。
+    // 顶栏搜索：左上角放大镜进入搜索态，顶栏原位变成搜索栏过滤**已加载**的收藏内容；
+    // 帖子标签按帖子标题过滤，作者标签按作者名称 / ID 过滤（各自独立关键词）。
+    // 点 ❌（或「取消」）清空当前标签关键词并退出搜索态，顶栏恢复原状。
     var searchActive by rememberSaveable { mutableStateOf(false) }
+    var postQuery by rememberSaveable { mutableStateOf("") }
     var creatorQuery by rememberSaveable { mutableStateOf("") }
     val keyboard = LocalSoftwareKeyboardController.current
+    val filteredPosts = remember(sortedPosts, postQuery) {
+        val q = postQuery.trim()
+        if (q.isEmpty()) sortedPosts
+        else sortedPosts.filter { (it.title ?: "").contains(q, ignoreCase = true) }
+    }
     val filteredCreators = remember(creatorsState.items, creatorQuery) {
         val q = creatorQuery.trim()
         if (q.isEmpty()) creatorsState.items
@@ -399,30 +448,69 @@ fun FavoritesScreen(
         }
     }
 
-    val postsListState = rememberLazyListState()
-    val creatorsListState = rememberLazyListState()
+    val postsGridState = rememberLazyGridState()
+    val creatorsGridState = rememberLazyGridState()
+    val scope = rememberCoroutineScope()
+    // 视图切换（网格/列表）后直接回顶：条目顺序没变，立即滚即可
+    fun scrollCurrentTabToTop() {
+        scope.launch {
+            if (tab == 0) postsGridState.scrollToItem(0) else creatorsGridState.scrollToItem(0)
+        }
+    }
+    // 排序切换后的回顶：不能立刻滚 —— 重排后 LazyGrid 会按 key 保住「旧的第一项」在
+    // 新顺序里的位置，看起来就像没回到第一行。这里先记下当前列表，等重排后的新列表
+    // 真正进入组合（或 300ms 兜底，兼容选了同一项没触发重排的情况）并布局一帧后再归零。
+    var pendingSortScroll by remember { mutableStateOf(false) }
+    var sortScrollTab by remember { mutableIntStateOf(0) }
+    var sortScrollFrom by remember { mutableStateOf<Any?>(null) }
+    fun scrollCurrentTabToTopAfterSort() {
+        sortScrollTab = tab
+        sortScrollFrom = if (tab == 0) filteredPosts else filteredCreators
+        pendingSortScroll = true
+    }
+    LaunchedEffect(pendingSortScroll, tab, filteredPosts, filteredCreators) {
+        if (!pendingSortScroll) return@LaunchedEffect
+        val current = if (sortScrollTab == 0) filteredPosts else filteredCreators
+        if (current === sortScrollFrom) {
+            // 新的排序结果还没到（或选了同一项不会重排）：最多等 300ms；
+            // 新列表一到本 effect 会以新参数重启，立刻往下走
+            withTimeoutOrNull(300) { delay(300) }
+            if (!pendingSortScroll) return@LaunchedEffect
+        }
+        withFrameNanos { }
+        withFrameNanos { }
+        if (sortScrollTab == 0) {
+            postsGridState.scrollToItem(0)
+        } else {
+            creatorsGridState.scrollToItem(0)
+        }
+        pendingSortScroll = false
+    }
+    // 方形网格 / 条形列表切换：帖子与首页共用偏好，作者独立一份
+    var isPostsGrid by remember { mutableStateOf(viewModel.isPostViewGrid()) }
+    var isCreatorsGrid by remember { mutableStateOf(viewModel.isCreatorViewGrid()) }
     // 每次进入自动刷新账号收藏。**帖子流只有停留在顶部才重置**：重置后只保留
     // 第一页，深处看完作品返回会把阅读位置打回开头；深处返回保持原样，
     // 想看最新收藏回到顶部重进或下拉刷新。作者列表为全量刷新（key 稳定不丢位置）。
     EnterRefreshEffect {
-        viewModel.refreshAll(refreshPosts = postsListState.firstVisibleItemIndex == 0)
+        viewModel.refreshAll(refreshPosts = postsGridState.firstVisibleItemIndex == 0)
     }
 
     // 多选模式：与多选无关的排序控件让位（退出多选自动恢复）
     val selectionScoped = isPostSelectionActive()
     val bottomBarState = LocalBottomBarScrollState.current
         ?: rememberAppBottomBarScrollState()
-    val postsScrollToTop = rememberListScrollToTopState(postsListState, onReachTop = { bottomBarState?.show() })
-    val creatorsScrollToTop = rememberListScrollToTopState(creatorsListState, onReachTop = { bottomBarState?.show() })
+    val postsScrollToTop = rememberGridScrollToTopState(postsGridState, onReachTop = { bottomBarState?.show() })
+    val creatorsScrollToTop = rememberGridScrollToTopState(creatorsGridState, onReachTop = { bottomBarState?.show() })
     AppScaffold(
         topBar = {
             if (searchActive) {
                 // 搜索态：顶栏原位变成搜索栏（自带状态栏内边距，与正常顶栏同高对齐）
                 AppSearchField(
-                    query = creatorQuery,
-                    onQueryChange = { creatorQuery = it },
+                    query = if (tab == 0) postQuery else creatorQuery,
+                    onQueryChange = { if (tab == 0) postQuery = it else creatorQuery = it },
                     onSearch = { keyboard?.hide() },
-                    placeholder = "搜索已收藏的作者（名称 / ID）",
+                    placeholder = if (tab == 0) "搜索已收藏的帖子（标题）" else "搜索已收藏的作者（名称 / ID）",
                     modifier = Modifier
                         .fillMaxWidth()
                         .statusBarsPadding()
@@ -431,7 +519,7 @@ fun FavoritesScreen(
                         // ❌：清空关键词并退出搜索态，顶栏恢复原状
                         AppIconButton(
                             onClick = {
-                                creatorQuery = ""
+                                if (tab == 0) postQuery = "" else creatorQuery = ""
                                 searchActive = false
                                 keyboard?.hide()
                             },
@@ -461,18 +549,44 @@ fun FavoritesScreen(
                         AppIconButton(
                             onClick = { searchActive = true },
                             icon = LucideIcons.search,
-                            contentDescription = "搜索收藏作者",
+                            contentDescription = if (tab == 0) "搜索收藏帖子" else "搜索收藏作者",
                             modifier = Modifier.align(Alignment.CenterStart),
                         )
                     }
                     // 排序入口收进标题行右侧：只影响展示顺序（云端「加载更多」拿到的仍是接口顺序）；
                     // 未登录没有可排序的内容，多选期间让位（退出多选自动恢复）
                     if (loggedIn && !selectionScoped) {
-                        Box(Modifier.align(Alignment.CenterEnd)) {
+                        Row(
+                            Modifier.align(Alignment.CenterEnd),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            // 方形网格 / 条形列表切换：与首页右上角同款图标、同尺寸，纯白，紧邻排序胶囊
+                            IconButton(
+                                onClick = {
+                                    if (tab == 0) {
+                                        isPostsGrid = !isPostsGrid
+                                        viewModel.setPostViewGrid(isPostsGrid)
+                                    } else {
+                                        isCreatorsGrid = !isCreatorsGrid
+                                        viewModel.setCreatorViewGrid(isCreatorsGrid)
+                                    }
+                                    scrollCurrentTabToTop()
+                                },
+                            ) {
+                                val grid = if (tab == 0) isPostsGrid else isCreatorsGrid
+                                Icon(
+                                    imageVector = if (grid) LucideIcons.listView else LucideIcons.gridView,
+                                    contentDescription = if (grid) "切换为列表视图" else "切换为网格视图",
+                                    tint = Color.White,
+                                )
+                            }
                             if (tab == 0) {
                                 PostSortMenu(
                                     current = sortMode,
-                                    onSelect = viewModel::setSortMode,
+                                    onSelect = {
+                                        viewModel.setSortMode(it)
+                                        scrollCurrentTabToTopAfterSort()
+                                    },
                                     // 收藏页没有搜索关键词，「相关度」没有意义，不列出来
                                     hiddenModes = setOf(PostSortMode.RELEVANCE),
                                     note = "排序作用于已加载的收藏；「收藏时间」用的是云端收藏序号",
@@ -480,7 +594,10 @@ fun FavoritesScreen(
                             } else {
                                 CreatorSortMenu(
                                     current = creatorSortMode,
-                                    onSelect = viewModel::setCreatorSort,
+                                    onSelect = {
+                                        viewModel.setCreatorSort(it)
+                                        scrollCurrentTabToTopAfterSort()
+                                    },
                                     // 收藏作者列表没有搜索关键词，「相关度」在这里无从计算
                                     hiddenModes = setOf(CreatorSortMode.RELEVANCE),
                                     note = "排序作用于已加载的收藏作者",
@@ -534,9 +651,12 @@ fun FavoritesScreen(
             when (tab) {
                 0 -> PostsTab(
                     bottomBarState = bottomBarState,
-                    listState = postsListState,
+                    gridState = postsGridState,
                     scrollToTop = postsScrollToTop,
-                    state = postsState.copy(items = sortedPosts),
+                    state = postsState.copy(items = filteredPosts),
+                    isGrid = isPostsGrid,
+                    searchQuery = postQuery.takeIf { it.isNotBlank() },
+                    baseUrl = baseUrl,
                     username = username,
                     bottomPadding = padding.calculateBottomPadding(),
                     onOpen = { post ->
@@ -548,14 +668,28 @@ fun FavoritesScreen(
                 )
                 else -> CreatorsTab(
                     bottomBarState = bottomBarState,
-                    listState = creatorsListState,
+                    gridState = creatorsGridState,
                     scrollToTop = creatorsScrollToTop,
                     state = creatorsState.copy(items = filteredCreators),
+                    isGrid = isCreatorsGrid,
                     searchQuery = creatorQuery.takeIf { it.isNotBlank() },
                     baseUrl = baseUrl,
                     bottomPadding = padding.calculateBottomPadding(),
                     onOpen = { creator ->
-                        navController.navigate(Routes.creator(creator.service, creator.id))
+                        val refs = filteredCreators.map {
+                            com.archive.app.data.CreatorRef(it.service, it.id)
+                        }
+                        val pos = refs.indexOfFirst {
+                            it.service == creator.service && it.id == creator.id
+                        }
+                        if (pos >= 0) {
+                            viewModel.saveCreatorSequence("favorites-creators", filteredCreators)
+                            navController.navigate(
+                                Routes.creator(creator.service, creator.id, "favorites-creators", pos),
+                            )
+                        } else {
+                            navController.navigate(Routes.creator(creator.service, creator.id))
+                        }
                     },
                     onRemove = { viewModel.unfavoriteCreator(it) },
                     onRetry = { viewModel.loadCreators() },
@@ -580,9 +714,12 @@ fun FavoritesScreen(
 @Composable
 private fun PostsTab(
     bottomBarState: com.archive.app.ui.design.AppBottomBarScrollState,
-    listState: LazyListState,
+    gridState: LazyGridState,
     scrollToTop: ScrollToTopState,
     state: FavoritesViewModel.ListState<FavoritePost>,
+    isGrid: Boolean,
+    searchQuery: String? = null,
+    baseUrl: String,
     username: String?,
     bottomPadding: androidx.compose.ui.unit.Dp,
     onOpen: (FavoritePost) -> Unit,
@@ -595,7 +732,7 @@ private fun PostsTab(
     val itemCount = state.items.size
     val atLoadedEnd by remember(itemCount) {
         derivedStateOf {
-            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+            val lastVisible = gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
             itemCount > 0 && lastVisible >= itemCount - 1
         }
     }
@@ -614,31 +751,47 @@ private fun PostsTab(
             )
         }
         state.items.isEmpty() -> PullableState {
-            AppEmptyState("账号「${username ?: ""}」还没有收藏的帖子")
+            AppEmptyState(
+                if (searchQuery != null) "没有匹配「$searchQuery」的收藏帖子"
+                else "账号「${username ?: ""}」还没有收藏的帖子",
+            )
         }
-        else -> LazyColumn(
-            bottomBarState.attach(Modifier.fillMaxSize().appListModifier()),
-            state = listState,
-                contentPadding = PaddingValues(bottom = bottomPadding + 12.dp),
-            ) {
+        else -> LazyVerticalGrid(
+            columns = GridCells.Fixed(if (isGrid) 2 else 1),
+            modifier = bottomBarState.attach(Modifier.fillMaxSize().appListModifier()),
+            state = gridState,
+            contentPadding = PaddingValues(bottom = bottomPadding + 12.dp),
+            verticalArrangement = Arrangement.spacedBy(if (isGrid) 4.dp else 0.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
             items(
                 state.items.size,
                 key = { state.items[it].let { f -> "${f.service}/${f.user}/${f.id}" } },
+                
             ) { i ->
                 val post = state.items[i]
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    PostCard(
-                        post = post.toSummary(),
-                        isFavorite = true,
-                        onFavorite = { onRemove(post) },
-                        onClick = { onOpen(post) },
+                if (isGrid) {
+                    FavoritePostSquareCard(
+                        post = post,
+                        baseUrl = baseUrl,
+                        onOpen = { onOpen(post) },
+                        onRemove = { onRemove(post) },
                     )
+                } else {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        PostCard(
+                            post = post.toSummary(),
+                            isFavorite = true,
+                            onFavorite = { onRemove(post) },
+                            onClick = { onOpen(post) },
+                        )
+                    }
                 }
             }
             if (state.loadingMore) {
-                item { AppLoadingItem() }
-            } else if (!state.endReached && (!listState.canScrollForward || state.error != null)) {
-                item {
+                item() { AppLoadingItem() }
+            } else if (!state.endReached && (!gridState.canScrollForward || state.error != null)) {
+                item() {
                     AppButton(
                         text = "加载更多",
                         onClick = onLoadMore,
@@ -650,7 +803,7 @@ private fun PostsTab(
                 }
             }
             state.error?.let { message ->
-                item {
+                item() {
                     AppText(
                         message,
                         style = AppTextStyle.SMALL,
@@ -665,9 +818,10 @@ private fun PostsTab(
 @Composable
 private fun CreatorsTab(
     bottomBarState: com.archive.app.ui.design.AppBottomBarScrollState,
-    listState: LazyListState,
+    gridState: LazyGridState,
     scrollToTop: ScrollToTopState,
     state: FavoritesViewModel.ListState<FavoriteCreator>,
+    isGrid: Boolean,
     searchQuery: String? = null,
     baseUrl: String,
     bottomPadding: androidx.compose.ui.unit.Dp,
@@ -691,28 +845,268 @@ private fun CreatorsTab(
                 else "还没有收藏的作者",
             )
         }
-        else -> LazyColumn(
-            bottomBarState.attach(Modifier.fillMaxSize().appListModifier()),
-            state = listState,
-            contentPadding = PaddingValues(bottom = bottomPadding + 12.dp),
+        else -> LazyVerticalGrid(
+            columns = GridCells.Fixed(if (isGrid) 2 else 1),
+            modifier = bottomBarState.attach(Modifier.fillMaxSize().appListModifier()),
+            state = gridState,
+            contentPadding = PaddingValues(
+                start = if (isGrid) 4.dp else 0.dp,
+                end = if (isGrid) 4.dp else 0.dp,
+                bottom = bottomPadding + 12.dp,
+            ),
+            verticalArrangement = Arrangement.spacedBy(if (isGrid) 4.dp else 0.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            items(state.items.size, key = { state.items[it].let { c -> "${c.service}/${c.id}" } }) { i ->
+            items(state.items.size, key = { state.items[it].let { c -> "${c.service}/${c.id}" } }, ) { i ->
                 val creator = state.items[i]
-                FavoriteCreatorCard(
-                    creator = creator,
-                    baseUrl = baseUrl,
-                    onOpen = { onOpen(creator) },
-                    onRemove = { onRemove(creator) },
-                )
+                if (isGrid) {
+                    FavoriteCreatorSquareCard(
+                        creator = creator,
+                        baseUrl = baseUrl,
+                        onOpen = { onOpen(creator) },
+                        onRemove = { onRemove(creator) },
+                    )
+                } else {
+                    FavoriteCreatorCard(
+                        creator = creator,
+                        baseUrl = baseUrl,
+                        onOpen = { onOpen(creator) },
+                        onRemove = { onRemove(creator) },
+                    )
+                }
             }
             state.error?.let { message ->
-                item {
+                item() {
                     AppText(
                         message,
                         style = AppTextStyle.SMALL,
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
                     )
                 }
+            }
+        }
+    }
+}
+
+/**
+ * 网格卡片缩放系数：按卡片可用宽度等比缩放（手机 ≈170dp 基准为 1x，1.6x 封顶）。
+ * 平板固定 2 列时卡片变宽，头像 / 名字 / 作品名等同步放大，避免「大卡片配小字」。
+ */
+@Composable
+private fun GridCardScale(content: @Composable (Float) -> Unit) {
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val scale = (maxWidth / 170.dp).coerceIn(1f, 1.6f)
+        content(scale)
+    }
+}
+
+/**
+ * 收藏帖子方形网格卡片：1:1 作品封面 + 单行标题 / 作者与日期 + 取消收藏。
+ * 沿用 postSelection，长按多选与方块预览同时可用。
+ */
+@Composable
+private fun FavoritePostSquareCard(
+    post: FavoritePost,
+    baseUrl: String,
+    onOpen: () -> Unit,
+    onRemove: () -> Unit,
+) {
+    val colors = LocalPurrColors.current
+    val title = post.title?.ifBlank { null } ?: "(无标题)"
+    val date = Fmt.isoDate(post.published).take(10).drop(5).ifBlank { Fmt.relativeIso(post.published) }
+    val coverUrl = post.postCover()?.path?.let { UrlProvider.thumbnailUrl(baseUrl, it) }
+    AppCard(modifier = Modifier.padding(4.dp)) {
+        GridCardScale { scale ->
+            Column(Modifier.postSelection(post.toSummary(), onOpen)) {
+                Box(Modifier.fillMaxWidth()) {
+                    if (coverUrl != null) {
+                        ThumbImage(
+                            url = coverUrl,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(1f)
+                                .clip(RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp)),
+                            contentDescription = title,
+                            cornerRadius = 0,
+                        )
+                    } else {
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(1f)
+                                .background(colors.surfaceContainerHigh),
+                        )
+                    }
+                }
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(
+                            start = (8 * scale).dp,
+                            end = (6 * scale).dp,
+                            top = (6 * scale).dp,
+                            bottom = (6 * scale).dp,
+                        ),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            title,
+                            color = colors.textPrimary,
+                            fontSize = (12 * scale).sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            "${post.user} · $date",
+                            color = colors.textSecondary,
+                            fontSize = (10 * scale).sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(top = (2 * scale).dp),
+                        )
+                    }
+                    IconButton(
+                        onClick = onRemove,
+                        modifier = Modifier.size((20 * scale).dp),
+                    ) {
+                        Icon(
+                            imageVector = LucideIcons.favoritesFill,
+                            contentDescription = "取消收藏",
+                            tint = colors.primary,
+                            modifier = Modifier.size((16 * scale).dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 收藏作者方形网格卡片：1:1 方形封面 + 右上平台徽标 + 左下悬浮圆角头像 + 名称 / ID。
+ */
+@Composable
+private fun FavoriteCreatorSquareCard(
+    creator: FavoriteCreator,
+    baseUrl: String,
+    onOpen: () -> Unit,
+    onRemove: () -> Unit,
+) {
+    val colors = LocalPurrColors.current
+    AppCard(
+        modifier = Modifier.padding(4.dp),
+        onClick = onOpen,
+    ) {
+        GridCardScale { scale ->
+            val avatarShape = RoundedCornerShape((13 * scale).dp)
+            Column {
+            Box(Modifier.fillMaxWidth()) {
+                ThumbImage(
+                    url = UrlProvider.bannerUrl(baseUrl, creator.service, creator.id),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(1f)
+                        .clip(RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp)),
+                    contentDescription = null,
+                    blurredOverride = false,
+                    cornerRadius = 0,
+                )
+                val brand = com.archive.app.ui.theme.serviceBrandColor(creator.service)
+                    ?: colors.primary
+                Box(
+                    Modifier
+                        .align(Alignment.TopEnd)
+                        .padding((7 * scale).dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(brand.copy(alpha = 0.20f))
+                        .padding(horizontal = (7 * scale).dp, vertical = (2 * scale).dp),
+                ) {
+                    Text(
+                        com.archive.app.ui.theme.servicePlatformLabel(creator.service),
+                        color = brand,
+                        fontSize = (9 * scale).sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+                CreatorAvatar(
+                    url = UrlProvider.iconUrl(baseUrl, creator.service, creator.id),
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(start = (9 * scale).dp)
+                        .offset(y = (23 * scale).dp)
+                        .size((46 * scale).dp)
+                        .clip(avatarShape)
+                        .border((2 * scale).dp, colors.surfaceContainer, avatarShape),
+                    contentDescription = creator.name,
+                    cornerRadius = (13 * scale).roundToInt(),
+                )
+            }
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(
+                        start = (8 * scale).dp,
+                        end = (6 * scale).dp,
+                        top = (25 * scale).dp,
+                        bottom = (6 * scale).dp,
+                    ),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    // 名字 + 更新时间同一行：名字过长省略号截断，时间始终完整可见
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            creator.name,
+                            color = colors.textPrimary,
+                            fontSize = (12 * scale).sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        Fmt.shortDateTime(creator.updated)?.let { stamp ->
+                            Row(
+                                Modifier.padding(start = (5 * scale).dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    imageVector = LucideIcons.clock,
+                                    contentDescription = null,
+                                    tint = colors.textSecondary,
+                                    modifier = Modifier.size((10 * scale).dp),
+                                )
+                                Text(
+                                    stamp,
+                                    color = colors.textSecondary,
+                                    fontSize = (9 * scale).sp,
+                                    modifier = Modifier.padding(start = (3 * scale).dp),
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        creator.id,
+                        color = colors.textSecondary,
+                        fontSize = (10 * scale).sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(top = (2 * scale).dp),
+                    )
+                }
+                IconButton(
+                    onClick = onRemove,
+                    modifier = Modifier.size((20 * scale).dp),
+                ) {
+                    Icon(
+                        imageVector = LucideIcons.favoritesFill,
+                        contentDescription = "取消收藏",
+                        tint = colors.primary,
+                        modifier = Modifier.size((16 * scale).dp),
+                    )
+                }
+            }
             }
         }
     }
@@ -825,12 +1219,24 @@ private fun FavoriteCreatorCard(
                     }
                 }
                 creator.updated?.let { updated ->
-                    Text(
-                        "更新于 ${Fmt.isoDate(updated).take(10)}",
-                        color = colors.textSecondary,
-                        fontSize = 13.sp,
-                        modifier = Modifier.padding(top = 2.dp),
-                    )
+                    // 条形预览：更新于 + 完整年月日与时分，带小时钟图标
+                    Row(
+                        Modifier.padding(top = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = LucideIcons.clock,
+                            contentDescription = null,
+                            tint = colors.textSecondary,
+                            modifier = Modifier.size(12.dp),
+                        )
+                        Text(
+                            "更新于 ${Fmt.isoDate(updated)}",
+                            color = colors.textSecondary,
+                            fontSize = 13.sp,
+                            modifier = Modifier.padding(start = 4.dp),
+                        )
+                    }
                 }
             }
         }

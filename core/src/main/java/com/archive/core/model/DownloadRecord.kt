@@ -46,7 +46,12 @@ data class DownloadRecord(
     /** 断点续传检查点（FEAT-RESUME-RESTART）：临时文件已写字节数，0 = 无有效断点。 */
     @SerializedName("tempOffset") val tempOffset: Long = 0L,
     /** 断点对应的完整文件总字节数（0 = 未知），续传时与服务端 Content-Length 比对。 */
-    @SerializedName("tempTotal") val tempTotal: Long = 0L
+    @SerializedName("tempTotal") val tempTotal: Long = 0L,
+    /**
+     * 「按作品分文件夹存放」：该记录归属的子目录名（下载目录下的直接子文件夹）。
+     * 统一目录存放（默认）为 null；重试/续传复用同一目录，不重复建新文件夹。
+     */
+    @SerializedName("subfolder") val subfolder: String? = null
 ) {
     companion object {
         /**

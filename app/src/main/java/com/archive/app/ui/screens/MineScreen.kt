@@ -37,6 +37,7 @@ import com.archive.app.ui.design.LocalBottomBarScrollState
 import com.archive.app.ui.design.hideBottomBarOnScroll
 import com.archive.app.ui.design.rememberAppBottomBarScrollState
 import com.archive.app.ui.design.appListModifier
+import com.archive.app.ui.components.captureThenNavigate
 import com.archive.app.ui.design.lucide.LucideIcons
 import com.archive.app.ui.navigation.Routes
 import com.archive.app.ui.theme.LocalPurrColors
@@ -265,7 +266,10 @@ fun MineScreen(
                 MineRow(
                     icon = LucideIcons.downloads,
                     title = androidx.compose.ui.res.stringResource(com.archive.app.R.string.mine_downloads),
-                    onClick = { navController.navigate(Routes.DOWNLOADS) },
+                    onClick = {
+                        // 进下载中心前先截下「我」页面，下载中心跟手右滑返回时左侧可用
+                        context.captureThenNavigate { navController.navigate(Routes.DOWNLOADS) }
+                    },
                 )
                 AppDivider(Modifier.padding(start = 54.dp))
                 MineRow(

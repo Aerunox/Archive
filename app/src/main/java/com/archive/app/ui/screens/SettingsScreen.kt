@@ -92,6 +92,7 @@ class SettingsViewModel @Inject constructor(
         val downloadMaxRetry: Int,
         val filenameFormat: String,
         val downloadLocationName: String,
+        val perPostSubfolder: Boolean,
     )
 
     val prefs = MutableStateFlow(refreshPrefs())
@@ -113,6 +114,7 @@ class SettingsViewModel @Inject constructor(
         downloadMaxRetry = settingsManager.getDownloadMaxRetry(),
         filenameFormat = settingsManager.getFilenameFormat().key,
         downloadLocationName = settingsManager.getDownloadLocationName(),
+        perPostSubfolder = settingsManager.isPerPostSubfolderEnabled(),
     )
 
     fun refreshPrefsState() { prefs.value = refreshPrefs() }
@@ -181,6 +183,9 @@ class SettingsViewModel @Inject constructor(
     fun setDownloadMaxRetry(v: Int) { settingsManager.setDownloadMaxRetry(v); refreshPrefsState() }
     fun setFilenameFormat(v: String) { settingsManager.setFilenameFormat(com.archive.core.store.SettingsManager.FilenameFormat.fromKey(v)); refreshPrefsState() }
     fun setDownloadDirectory(uri: android.net.Uri?, displayName: String) { settingsManager.setDownloadTreeUri(uri, displayName); refreshPrefsState() }
+
+    /** 「是否建子文件夹」：false = 统一目录存放；true = 每次下载作品在下载目录下建同名子文件夹。 */
+    fun setPerPostSubfolder(enabled: Boolean) { settingsManager.setPerPostSubfolder(enabled); refreshPrefsState() }
 
     fun clearImageCache(onDone: () -> Unit) {
         viewModelScope.launch {
@@ -413,6 +418,18 @@ private fun buildSettingsGroups(
     )
     add(
         SettingsCategory.DOWNLOAD,
+        SettingItem("是否建子文件夹") {
+            AppDropdownSetting(
+                title = "是否建子文件夹",
+                summary = "选择下载文件如何归档",
+                items = listOf("统一目录存放", "按作品分文件夹存放"),
+                selectedIndex = if (prefs.perPostSubfolder) 1 else 0,
+                onSelect = { viewModel.setPerPostSubfolder(it == 1) },
+            )
+        },
+    )
+    add(
+        SettingsCategory.DOWNLOAD,
         SettingItem("最大并发数") {
             AppSliderSetting(
                 title = "最大并发数（1–5）",
@@ -453,7 +470,8 @@ private fun buildSettingsGroups(
         SettingItem("文件命名格式") {
             AppDropdownSetting(
                 title = "文件命名格式",
-                items = listOf("原始文件名", "时间戳", "标题_时间"),
+                // 「时间戳」已改为「文件顺序」：按网站内排序以 作品名(1)(2)(3)… 编号命名
+                items = listOf("原始文件名", "文件顺序", "标题_时间"),
                 selectedIndex = when (prefs.filenameFormat) {
                     "original" -> 0
                     "title_time" -> 2

@@ -61,13 +61,16 @@ class AppBottomBarScrollState internal constructor(
 
 @Composable
 fun rememberAppBottomBarScrollState(
-    hideThreshold: androidx.compose.ui.unit.Dp = 16.dp,
-    showFlingVelocity: Float = 120f,
+    hideThreshold: androidx.compose.ui.unit.Dp = 20.dp,
+    showFlingVelocity: Float = 650f,
 ): AppBottomBarScrollState {
     val visible = remember { mutableStateOf(true) }
     val density = LocalDensity.current
     val thresholdPx = with(density) { hideThreshold.toPx() }
-    val accumulatedDown = remember { mutableFloatStateOf(0f) }
+    // 带符号的滚动累计：向下滚为负、回滚为正。
+    // 必须累计超过阈值才切换方向，避免滚动中一帧反向抖动或惯性回弹就把底栏
+    // 弹出来（之前任意 dy>0 立即 show，浏览列表时底栏会反复闪）。
+    val accum = remember { mutableFloatStateOf(0f) }
 
     val connection = remember(thresholdPx, showFlingVelocity) {
         object : NestedScrollConnection {
@@ -75,15 +78,19 @@ fun rememberAppBottomBarScrollState(
                 if (source == NestedScrollSource.Fling) return Offset.Zero
                 val dy = available.y
                 if (dy < 0f) {
-                    // 内容向上滑动 = 用户在往列表深处滚 → 累计后隐藏
-                    accumulatedDown.floatValue += -dy
-                    if (visible.value && accumulatedDown.floatValue > thresholdPx) {
+                    // 内容向上滑动 = 往列表深处滚 → 累计负值；够了就隐藏
+                    accum.floatValue = (accum.floatValue + dy).coerceAtMost(0f)
+                    if (visible.value && -accum.floatValue > thresholdPx) {
                         visible.value = false
+                        accum.floatValue = 0f
                     }
                 } else if (dy > 0f) {
-                    // 回滚 → 立即显示
-                    accumulatedDown.floatValue = 0f
-                    if (!visible.value) visible.value = true
+                    // 回滚 → 累计正值；够了才显示，抖一下不响应
+                    accum.floatValue = (accum.floatValue + dy).coerceAtLeast(0f)
+                    if (!visible.value && accum.floatValue > thresholdPx) {
+                        visible.value = true
+                        accum.floatValue = 0f
+                    }
                 }
                 return Offset.Zero
             }
@@ -93,18 +100,27 @@ fun rememberAppBottomBarScrollState(
                 available: Offset,
                 source: NestedScrollSource,
             ): Offset {
-                // 列表已到顶（滚动被消费光）时仍有向下的余量 → 保证显示
-                if (available.y > 0f) {
-                    accumulatedDown.floatValue = 0f
+                // 列表已到顶（滚动被消费光）时仍有向下的余量；且必须确实是用户拖动，
+                // 惯性/回弹残留不触发，避免滑动中底栏自己跳出来
+                if (source == NestedScrollSource.UserInput && available.y > thresholdPx) {
+                    accum.floatValue = 0f
                     if (!visible.value) visible.value = true
                 }
                 return Offset.Zero
             }
 
             override suspend fun onPreFling(available: Velocity): Velocity {
-                when {
-                    available.y < -showFlingVelocity -> visible.value = false
-                    available.y > showFlingVelocity -> visible.value = true
+                // 只有明确、足够快的甩动才切换，否则保持现状
+                if (available.y < -showFlingVelocity) {
+                    if (visible.value) {
+                        visible.value = false
+                        accum.floatValue = 0f
+                    }
+                } else if (available.y > showFlingVelocity) {
+                    if (!visible.value) {
+                        visible.value = true
+                        accum.floatValue = 0f
+                    }
                 }
                 return Velocity.Zero
             }

@@ -10,14 +10,37 @@ import com.archive.core.model.DownloadType
  */
 interface DownloadEnqueuer {
 
-    /** 入队图片下载任务，返回下载记录 id。 */
-    suspend fun enqueueImageDownload(url: String, fileName: String, mimeType: String = "image/jpeg"): String
+    /**
+     * 入队图片下载任务，返回下载记录 id。
+     * @param subfolderName 「按作品分文件夹存放」的作品名（null = 忽略，走统一目录存放）；
+     *                      同名作品依次建 `作品名(1)`、`作品名(2)`……
+     * @param orderIndex 该文件在作品内的网站排序（1 起算）；「文件顺序」命名格式用到
+     */
+    suspend fun enqueueImageDownload(
+        url: String,
+        fileName: String,
+        mimeType: String = "image/jpeg",
+        subfolderName: String? = null,
+        orderIndex: Int? = null,
+    ): String
 
     /** 入队视频下载任务，返回下载记录 id。 */
-    suspend fun enqueueVideoDownload(url: String, fileName: String, mimeType: String = "video/mp4"): String
+    suspend fun enqueueVideoDownload(
+        url: String,
+        fileName: String,
+        mimeType: String = "video/mp4",
+        subfolderName: String? = null,
+        orderIndex: Int? = null,
+    ): String
 
     /** 入队附件下载任务，返回下载记录 id。 */
-    suspend fun enqueueAttachmentDownload(url: String, fileName: String, mimeType: String): String
+    suspend fun enqueueAttachmentDownload(
+        url: String,
+        fileName: String,
+        mimeType: String,
+        subfolderName: String? = null,
+        orderIndex: Int? = null,
+    ): String
 
     /**
      * 入队"跳过下载"记录（FEAT-PREVIEW-ONLY-SKIP）。
