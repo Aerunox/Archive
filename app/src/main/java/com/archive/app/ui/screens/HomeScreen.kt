@@ -26,7 +26,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.unit.dp
@@ -71,6 +70,7 @@ import com.archive.app.ui.design.AppText
 import com.archive.app.ui.design.AppTextStyle
 import com.archive.app.ui.design.AppScaffold
 import com.archive.app.ui.design.LocalBottomBarScrollState
+import com.archive.app.ui.theme.LocalPurrColors
 import com.archive.app.ui.design.ProvideBottomBarScrollState
 import com.archive.app.ui.design.hideBottomBarOnScroll
 import com.archive.app.ui.design.rememberAppBottomBarScrollState
@@ -296,14 +296,16 @@ fun HomeScreen(
                         exit = fadeOut() + shrinkHorizontally(),
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            // 通知铃铛：纯白
+                            // 顶栏图标随主题取色：浅色主题用主文字色（黑），深色主题保持亮色
+                            val topBarIconTint = LocalPurrColors.current.textPrimary
+                            // 通知铃铛
                             AppIconButton(
                                 onClick = { navController.navigate(Routes.NOTIFICATIONS) },
                                 icon = LucideIcons.alarm,
                                 contentDescription = "通知中心",
-                                tint = Color.White,
+                                tint = topBarIconTint,
                             )
-                            // 网格 / 列表预览切换：图标与当前预览模式一致（网格预览显示网格，条形预览显示列表），纯白
+                            // 网格 / 列表预览切换：图标与当前预览模式一致（网格预览显示网格，条形预览显示列表）
                             AppIconButton(
                                 onClick = {
                                     isGrid = !isGrid
@@ -311,7 +313,7 @@ fun HomeScreen(
                                 },
                                 icon = if (isGrid) LucideIcons.gridView else LucideIcons.listView,
                                 contentDescription = if (isGrid) "当前网格预览，切换为条形预览" else "当前条形预览，切换为网格预览",
-                                tint = Color.White,
+                                tint = topBarIconTint,
                             )
                         }
                     }
@@ -326,9 +328,9 @@ fun HomeScreen(
                         onSearch = { },
                         // 收起时只占图标一格，展开时吃满剩余宽度
                         modifier = if (searchActive) Modifier.weight(1f) else Modifier,
-                        iconTint = Color.White,
+                        iconTint = LocalPurrColors.current.textPrimary,
                     )
-                    // 原汉堡菜单位置（紧邻排序胶囊）：改为齿轮图标，仍打开全屏菜单（功能不变），纯白
+                    // 原汉堡菜单位置（紧邻排序胶囊）：改为齿轮图标，仍打开全屏菜单（功能不变）
                     AppIconButton(
                         onClick = { menuController.open(menuCenter) },
                         icon = LucideIcons.settings,
@@ -337,7 +339,7 @@ fun HomeScreen(
                             menuCenter = coords.positionInRoot() +
                                 Offset(coords.size.width / 2f, coords.size.height / 2f)
                         },
-                        tint = Color.White,
+                        tint = LocalPurrColors.current.textPrimary,
                     )
                     // 排序入口放在标题行最右端（全屏菜单按钮之后）：只作用于**已加载**的内容
                     // （站点接口没有排序参数），站内搜索的结果同样按它排列。
